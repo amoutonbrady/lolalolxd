@@ -1,0 +1,611 @@
+namespace lolalolxd
+
+// AI Off-Meta Build Advisor supporting Ollama, OpenAI, Gemini, and custom OpenAI-compatible endpoints.
+
+pub fn default_endpoint_for_provider(p: AiProvider) -> str {
+    match p {
+        AiProvider.Ollama => "http://127.0.0.1:11434/v1/chat/completions",
+        AiProvider.OpenAi => "https://api.openai.com/v1/chat/completions",
+        AiProvider.Gemini => "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        AiProvider.Custom => "http://127.0.0.1:1234/v1/chat/completions",
+    }
+}
+
+pub fn default_model_for_provider(p: AiProvider) -> str {
+    match p {
+        AiProvider.Ollama => "llama3.1",
+        AiProvider.OpenAi => "gpt-4o-mini",
+        AiProvider.Gemini => "gemini-2.0-flash",
+        AiProvider.Custom => "local-model",
+    }
+}
+
+pub fn ai_provider_label(p: AiProvider) -> str {
+    match p {
+        AiProvider.Ollama => "Ollama (Local)",
+        AiProvider.OpenAi => "OpenAI",
+        AiProvider.Gemini => "Gemini",
+        AiProvider.Custom => "Custom",
+    }
+}
+
+fn ai_provider_slug(p: AiProvider) -> str {
+    match p {
+        AiProvider.Ollama => "ollama",
+        AiProvider.OpenAi => "openai",
+        AiProvider.Gemini => "gemini",
+        AiProvider.Custom => "custom",
+    }
+}
+
+fn ai_provider_from_slug(s: str) -> AiProvider {
+    let low = std.text.lower(s.trim())
+    if low == "openai" {
+        AiProvider.OpenAi
+    } else if low == "gemini" {
+        AiProvider.Gemini
+    } else if low == "custom" {
+        AiProvider.Custom
+    } else {
+        AiProvider.Ollama
+    }
+}
+
+fn ai_config_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? "."
+    std.path.join(base, "lolalolxd")
+}
+
+fn ai_config_path() -> str needs { std.sys.Env } {
+    std.path.join(ai_config_dir(), "ai_config.json")
+}
+
+fn ai_hex_digit(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 97 + (v - 10) }
+}
+
+fn ai_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34) // '"'
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(ai_hex_digit((b >> 4) & 0x0f))
+            out.push_byte(ai_hex_digit(b & 0x0f))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34) // '"'
+}
+
+fn ai_cursor_str(c: std.json.Cursor, fallback: str) -> str {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { return fallback.clone() } }
+    if k != std.json.Kind.Str {
+        return fallback.clone()
+    }
+    try { c.as_str()? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+fn ai_cursor_u64(c: std.json.Cursor, fallback: u64) -> u64 {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { return fallback } }
+    if k == std.json.Kind.Number {
+        return try { c.as_u64()? } catch {
+            std.json.Bad { .. } => {
+                let f = try { c.as_f64()? } catch { std.json.Bad { .. } => { return fallback } }
+                if f < 0.0 { 0 } else { (f + 0.5).to_u64() }
+            },
+        }
+    }
+    if k == std.json.Kind.Str {
+        let s = try { c.as_str()? } catch { std.json.Bad { .. } => { return fallback } }
+        return try { std.num.parse_u64(s.trim())? } catch {
+            Malformed { .. } => fallback,
+            std.Overflow { .. } => fallback,
+        }
+    }
+    fallback
+}
+
+fn ai_read_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return fallback.clone() } }
+    match field {
+        .Some(c) => ai_cursor_str(c, fallback),
+        .None => fallback.clone(),
+    }
+}
+
+fn ai_read_u64(obj: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return fallback } }
+    match field {
+        .Some(c) => ai_cursor_u64(c, fallback),
+        .None => fallback,
+    }
+}
+
+fn ai_read_u64_array(obj: std.json.Cursor, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return out } }
+    let .Some(arr) = field else { return out }
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(elem) = next else { break }
+        let val = ai_cursor_u64(elem, 0)
+        if val > 0 {
+            out.push(val)
+        }
+        continue
+    }
+    out
+}
+
+fn ai_read_str_array(obj: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return out } }
+    let .Some(arr) = field else { return out }
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(elem) = next else { break }
+        let s = ai_cursor_str(elem, "").trim()
+        if !s.is_empty() {
+            out.push(s)
+        }
+        continue
+    }
+    out
+}
+
+pub fn load_ai_config() -> AiConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = ai_config_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return AiConfig {}
+    }
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return AiConfig {} }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = try { root.kind()? } catch { std.json.Bad { .. } => { return AiConfig {} } }
+    if rk != std.json.Kind.Object {
+        return AiConfig {}
+    }
+    let provider = ai_provider_from_slug(ai_read_str(root, "provider", "ollama"))
+    let ep_raw = ai_read_str(root, "endpoint", "")
+    let model_raw = ai_read_str(root, "model", "")
+    let api_key = ai_read_str(root, "api_key", "")
+    AiConfig {
+        provider: provider,
+        endpoint: if ep_raw.trim().is_empty() { default_endpoint_for_provider(provider) } else { ep_raw },
+        model: if model_raw.trim().is_empty() { default_model_for_provider(provider) } else { model_raw },
+        api_key: api_key,
+    }
+}
+
+pub fn save_ai_config(cfg: AiConfig) needs { std.sys.Fs, std.sys.Env } {
+    let dir = ai_config_dir()
+    let path = ai_config_path()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"provider\": ")
+    ai_push_json_str(mut out, ai_provider_slug(cfg.provider))
+    out.push_str(",\n  \"endpoint\": ")
+    ai_push_json_str(mut out, cfg.endpoint)
+    out.push_str(",\n  \"model\": ")
+    ai_push_json_str(mut out, cfg.model)
+    out.push_str(",\n  \"api_key\": ")
+    ai_push_json_str(mut out, cfg.api_key)
+    out.push_str("\n}\n")
+    let text = try { out.to_str()? } catch { Malformed { .. } => { return } }
+    let _ = try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn resolve_effective_api_key(cfg: AiConfig) -> str needs { std.sys.Env } {
+    let direct = cfg.api_key.trim()
+    if !direct.is_empty() {
+        return direct
+    }
+    match cfg.provider {
+        AiProvider.OpenAi => std.sys.Env.var("OPENAI_API_KEY") ?? std.sys.Env.var("OPENROUTER_API_KEY") ?? "",
+        AiProvider.Gemini => std.sys.Env.var("GEMINI_API_KEY") ?? "",
+        AiProvider.Custom => std.sys.Env.var("OPENAI_API_KEY") ?? std.sys.Env.var("OPENROUTER_API_KEY") ?? "",
+        AiProvider.Ollama => "",
+    }
+}
+
+pub fn build_ai_prompt(req: AiBuildRequest) -> str {
+    let champ = if req.champion_name.trim().is_empty() {
+        "Champion #${req.champion_id}"
+    } else {
+        req.champion_name.trim()
+    }
+    let patch = if req.patch.trim().is_empty() { "latest" } else { req.patch.trim() }
+    let opp = if req.opponent_name.trim().is_empty() { "Unknown" } else { req.opponent_name.trim() }
+    let mode = if req.game_mode.trim().is_empty() { "CLASSIC" } else { req.game_mode.trim() }
+    let allies = if req.allies.is_empty() { "None listed" } else { std.text.join(req.allies, ", ") }
+    let enemies = if req.enemies.is_empty() { "None listed" } else { std.text.join(req.enemies, ", ") }
+    let goal = if req.goal.trim().is_empty() { "Creative high-impact off-meta build" } else { req.goal.trim() }
+
+    let lines: Vec<str> = [
+        "Design a viable League of Legends off-meta build using real Riot item, rune, and summoner spell IDs.",
+        "Patch: $patch",
+        "Champion: $champ (id ${req.champion_id})",
+        "Role: ${req.role.display_name()}",
+        "Lane Opponent: $opp",
+        "Game Mode: $mode",
+        "Allies: $allies",
+        "Enemies: $enemies",
+        "Goal: $goal",
+        "",
+        "Respond with PURE JSON ONLY (no markdown, no explanation outside JSON) matching this exact schema:",
+        "{\"title\":\"...\",\"archetype\":\"...\",\"playstyle\":\"...\",\"primary_style_id\":8100,\"sub_style_id\":8200,\"perk_ids\":[8112,8126,8140,8106,8210,8226,5008,5008,5001],\"spell_ids\":[4,14],\"starter_ids\":[1056,2003,2003],\"boots_id\":3020,\"core_ids\":[3118,4645,3089],\"late_ids\":[3135,3157,3102],\"skill_max\":[\"Q\",\"W\",\"E\"],\"reasoning\":\"...\"}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+fn ai_strip_fences_and_extract_json(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let cleaned = trimmed
+    if cleaned.starts_with("```") {
+        let first_nl = try { cleaned.find("\n")? } catch { NotFound { .. } => { return .None } }
+        cleaned = cleaned[first_nl + 1..cleaned.len()].trim()
+        if cleaned.ends_with("```") {
+            cleaned = cleaned[0..cleaned.len() - 3].trim()
+        }
+    }
+
+    let n = cleaned.len()
+    let start_opt: Option<u64> = .None
+    for i in 0..n {
+        if cleaned.byte(i) == 123 { // '{'
+            start_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(start_idx) = start_opt else { return .None }
+
+    let end_opt: Option<u64> = .None
+    for i in 0..n {
+        let idx = n - 1 - i
+        if idx < start_idx {
+            break
+        }
+        if cleaned.byte(idx) == 125 { // '}'
+            end_opt = .Some(idx)
+            break
+        }
+    }
+    let .Some(end_idx) = end_opt else { return .None }
+    if end_idx <= start_idx {
+        return .None
+    }
+    .Some(cleaned[start_idx..end_idx + 1].clone())
+}
+
+fn ai_skill_order_from_max(max: [str]) -> Vec<str> {
+    if max.len() < 3 {
+        return ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"]
+    }
+    let a = max[0].clone()
+    let b = max[1].clone()
+    let c = max[2].clone()
+    [
+        a.clone(), b.clone(), c.clone(),
+        a.clone(), a.clone(), "R",
+        a.clone(), b.clone(), a.clone(), b.clone(), "R",
+        b.clone(), b.clone(), c.clone(), c.clone(),
+    ]
+}
+
+pub fn parse_ai_build_json(
+    raw_text: str,
+    req: AiBuildRequest,
+    provider_label: str,
+) -> AiBuildRecommendation {
+    let .Some(json_slice) = ai_strip_fences_and_extract_json(raw_text) else {
+        return AiBuildRecommendation {
+            ok: false,
+            error: "AI response did not contain a valid JSON object",
+            provider_label: provider_label.clone(),
+        }
+    }
+
+    let bytes = std.bytes.of_str(json_slice)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = try { root.kind()? } catch {
+        std.json.Bad { .. } => {
+            return AiBuildRecommendation {
+                ok: false,
+                error: "failed to parse AI JSON object",
+                provider_label: provider_label.clone(),
+            }
+        },
+    }
+    if rk != std.json.Kind.Object {
+        return AiBuildRecommendation {
+            ok: false,
+            error: "AI JSON payload must be an object",
+            provider_label: provider_label.clone(),
+        }
+    }
+
+    let champ_name_val = if req.champion_name.trim().is_empty() {
+        "Champion #${req.champion_id}"
+    } else {
+        req.champion_name.trim()
+    }
+
+    let title = ai_read_str(root, "title", "AI Off-Meta $champ_name_val")
+    let archetype = ai_read_str(root, "archetype", "AI Off-Meta")
+    let playstyle_raw = ai_read_str(root, "playstyle", "")
+    let playstyle = if playstyle_raw.is_empty() {
+        ai_read_str(root, "summary", "Custom AI-crafted off-meta playstyle.")
+    } else {
+        playstyle_raw
+    }
+
+    let primary_style = ai_read_u64(root, "primary_style_id", 8100)
+    let sub_style = ai_read_u64(root, "sub_style_id", 8200)
+    let perk_ids_raw = ai_read_u64_array(root, "perk_ids")
+    let perk_ids: Vec<u64> = if !perk_ids_raw.is_empty() {
+        perk_ids_raw
+    } else {
+        let alt_perks = ai_read_u64_array(root, "selected_perk_ids")
+        if alt_perks.len() >= 6 {
+            alt_perks
+        } else {
+            [8112, 8126, 8140, 8106, 8210, 8226, 5008, 5008, 5001]
+        }
+    }
+
+    let spell_ids_raw = ai_read_u64_array(root, "spell_ids")
+    let spell_ids: Vec<u64> = if spell_ids_raw.is_empty() { [4, 14] } else { spell_ids_raw }
+
+    let starter_ids_raw = ai_read_u64_array(root, "starter_ids")
+    let starter_ids: Vec<u64> = if starter_ids_raw.is_empty() { [1056, 2003, 2003] } else { starter_ids_raw }
+
+    let boots_id = ai_read_u64(root, "boots_id", 3020)
+    let core_ids = ai_read_u64_array(root, "core_ids")
+    let late_ids = ai_read_u64_array(root, "late_ids")
+
+    let skill_max_raw = ai_read_str_array(root, "skill_max")
+    let skill_max: Vec<str> = if skill_max_raw.is_empty() { ["Q", "W", "E"] } else { skill_max_raw }
+    let skill_order = ai_skill_order_from_max(skill_max.view_of())
+
+    let reasoning = ai_read_str(root, "reasoning", "")
+
+    let build = ExoticBuild {
+        champion_id: req.champion_id,
+        champion_name: champ_name_val,
+        title: title,
+        archetype: archetype,
+        role: req.role,
+        source: "AI Advisor ($provider_label)",
+        summary: playstyle,
+        runes: RuneBuild {
+            primary_style_id: primary_style,
+            sub_style_id: sub_style,
+            selected_perk_ids: perk_ids,
+            label: "AI Recommended",
+        },
+        spell_ids: spell_ids,
+        starter_ids: starter_ids,
+        boots_id: boots_id,
+        core_ids: core_ids,
+        late_ids: late_ids,
+        skill_order: skill_order,
+        skill_max: skill_max,
+    }
+
+    AiBuildRecommendation {
+        ok: true,
+        error: "",
+        provider_label: provider_label.clone(),
+        build: build,
+        reasoning: reasoning,
+    }
+}
+
+fn ai_build_openai_request_body(model: str, prompt: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    ai_push_json_str(mut out, model)
+    out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":\"You are a League of Legends build analyst. Output valid JSON only.\"},{\"role\":\"user\",\"content\":")
+    ai_push_json_str(mut out, prompt)
+    out.push_str("}],\"temperature\":0.4}")
+    try { out.to_str()? } catch { Malformed { .. } => "{}" }
+}
+
+fn ai_build_gemini_request_body(prompt: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"contents\":[{\"parts\":[{\"text\":")
+    ai_push_json_str(mut out, prompt)
+    out.push_str("}]}]}")
+    try { out.to_str()? } catch { Malformed { .. } => "{}" }
+}
+
+fn ai_extract_openai_content(resp_body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(resp_body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let choices = try { root.field("choices")? } catch { std.json.Bad { .. } => { return .None } }
+    let first = try { choices.index(0)? } catch { std.json.Bad { .. } => { return .None } }
+    let msg = try { first.field("message")? } catch { std.json.Bad { .. } => { return .None } }
+    let content = try { msg.field("content")? } catch { std.json.Bad { .. } => { return .None } }
+    let text = try { content.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+fn ai_extract_gemini_content(resp_body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(resp_body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let candidates = try { root.field("candidates")? } catch { std.json.Bad { .. } => { return .None } }
+    let first = try { candidates.index(0)? } catch { std.json.Bad { .. } => { return .None } }
+    let content = try { first.field("content")? } catch { std.json.Bad { .. } => { return .None } }
+    let parts = try { content.field("parts")? } catch { std.json.Bad { .. } => { return .None } }
+    let p0 = try { parts.index(0)? } catch { std.json.Bad { .. } => { return .None } }
+    let text_cur = try { p0.field("text")? } catch { std.json.Bad { .. } => { return .None } }
+    let text = try { text_cur.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+pub fn request_ai_build(
+    cfg: AiConfig,
+    req: AiBuildRequest,
+    cat: StaticCatalog,
+) -> AiBuildRecommendation needs { HttpTransport, std.sys.Env } {
+    let label = ai_provider_label(cfg.provider)
+    let endpoint = if cfg.endpoint.trim().is_empty() {
+        default_endpoint_for_provider(cfg.provider)
+    } else {
+        cfg.endpoint.trim()
+    }
+    let model = if cfg.model.trim().is_empty() {
+        default_model_for_provider(cfg.provider)
+    } else {
+        cfg.model.trim()
+    }
+    let key = resolve_effective_api_key(cfg)
+
+    let resolved_name = if req.champion_name.trim().is_empty() && req.champion_id > 0 {
+        champ_name(cat, req.champion_id)
+    } else {
+        req.champion_name.clone()
+    }
+    let allies_copy: Vec<str> = []
+    for a in req.allies {
+        allies_copy.push(a.clone())
+    }
+    let enemies_copy: Vec<str> = []
+    for e in req.enemies {
+        enemies_copy.push(e.clone())
+    }
+    let resolved_req = AiBuildRequest {
+        patch: req.patch.clone(),
+        champion_id: req.champion_id,
+        champion_name: resolved_name,
+        role: req.role,
+        opponent_name: req.opponent_name.clone(),
+        game_mode: req.game_mode.clone(),
+        allies: allies_copy,
+        enemies: enemies_copy,
+        goal: req.goal.clone(),
+    }
+
+    let prompt = build_ai_prompt(resolved_req)
+
+    let http_req = match cfg.provider {
+        AiProvider.Gemini => {
+            let url = if !key.is_empty() && !endpoint.contains("key=") {
+                if endpoint.contains("?") {
+                    "$endpoint&key=$key"
+                } else {
+                    "$endpoint?key=$key"
+                }
+            } else {
+                endpoint.clone()
+            }
+            let body = ai_build_gemini_request_body(prompt)
+            HttpRequest {
+                method: HttpMethod.Post,
+                url: url,
+                headers: [("Content-Type", "application/json"), ("Accept", "application/json")],
+                body: body,
+                timeout_secs: 45,
+            }
+        },
+        _ => {
+            let headers: Vec<(str, str)> = [
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+            ]
+            if !key.is_empty() {
+                headers.push(("Authorization", "Bearer $key"))
+            }
+            let body = ai_build_openai_request_body(model, prompt)
+            HttpRequest {
+                method: HttpMethod.Post,
+                url: endpoint.clone(),
+                headers: headers,
+                body: body,
+                timeout_secs: 45,
+            }
+        },
+    }
+
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(HttpTransport.send(http_req)?)
+    } catch {
+        HttpError { message, .. } => {
+            return AiBuildRecommendation {
+                ok: false,
+                error: "AI request failed: $message",
+                provider_label: label,
+            }
+        },
+    }
+    let .Some(resp) = resp_opt else {
+        return AiBuildRecommendation {
+            ok: false,
+            error: "AI request returned no response",
+            provider_label: label,
+        }
+    }
+    if !resp.is_ok() {
+        return AiBuildRecommendation {
+            ok: false,
+            error: "AI endpoint returned HTTP ${resp.status}",
+            provider_label: label,
+        }
+    }
+
+    let content_opt = match cfg.provider {
+        AiProvider.Gemini => ai_extract_gemini_content(resp.body),
+        _ => ai_extract_openai_content(resp.body),
+    }
+    let .Some(content) = content_opt else {
+        return AiBuildRecommendation {
+            ok: false,
+            error: "AI response missing message text content",
+            provider_label: label,
+        }
+    }
+
+    parse_ai_build_json(content, resolved_req, label)
+}

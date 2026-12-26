@@ -1,0 +1,387 @@
+namespace lolalolxd
+
+// Entrypoint for lolalolxd: CLI --check-sources verification or native GUI.
+
+fn parse_role_arg(s: str) -> Role {
+    let low = std.text.lower(s.trim())
+    if low == "top" {
+        Role.Top
+    } else if low == "jgl" || low == "jungle" {
+        Role.Jungle
+    } else if low == "mid" || low == "middle" {
+        Role.Mid
+    } else if low == "adc" || low == "bot" || low == "bottom" {
+        Role.Adc
+    } else if low == "sup" || low == "support" || low == "utility" {
+        Role.Support
+    } else {
+        Role.Mid
+    }
+}
+
+fn parse_tier_arg(s: str) -> RankTier {
+    let low = std.text.lower(s.trim())
+    if low == "all" {
+        RankTier.All
+    } else if low == "iron" {
+        RankTier.Iron
+    } else if low == "bronze" {
+        RankTier.Bronze
+    } else if low == "silver" {
+        RankTier.Silver
+    } else if low == "gold" {
+        RankTier.Gold
+    } else if low == "platinum" || low == "plat" {
+        RankTier.Platinum
+    } else if low == "emerald" {
+        RankTier.Emerald
+    } else if low == "emerald_plus" || low == "emerald+" {
+        RankTier.EmeraldPlus
+    } else if low == "diamond" {
+        RankTier.Diamond
+    } else if low == "diamond_plus" || low == "diamond+" {
+        RankTier.DiamondPlus
+    } else if low == "master" {
+        RankTier.Master
+    } else if low == "master_plus" || low == "master+" {
+        RankTier.MasterPlus
+    } else if low == "grandmaster" || low == "gm" {
+        RankTier.Grandmaster
+    } else if low == "challenger" || low == "chal" {
+        RankTier.Challenger
+    } else {
+        RankTier.EmeraldPlus
+    }
+}
+
+fn out_ln(s: str) needs { std.sys.Stdio } {
+    let w = std.io.StdoutWriter.new()
+    let _ = try {
+        w.write_str("$s\n")?
+        w.flush()?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn err_ln(s: str) needs { std.sys.Stdio } {
+    let w = std.io.StdoutWriter.new()
+    let _ = try {
+        w.write_str("$s\n")?
+        w.flush()?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn run_check_sources(args: [str]) -> u8 needs { HttpTransport, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let champ_id: u64 = 103
+    let role = Role.Mid
+    let enemy_id: u64 = 157
+    let tier = RankTier.EmeraldPlus
+
+    if args.len() > 1 {
+        champ_id = try { std.num.parse_u64(args[1])? } catch {
+            Malformed { .. } => 103,
+            std.Overflow { .. } => 103,
+        }
+    }
+    if args.len() > 2 {
+        role = parse_role_arg(args[2])
+    }
+    if args.len() > 3 {
+        enemy_id = try { std.num.parse_u64(args[3])? } catch {
+            Malformed { .. } => 157,
+            std.Overflow { .. } => 157,
+        }
+    }
+    if args.len() > 4 {
+        tier = parse_tier_arg(args[4])
+    }
+
+    let patch = try { fetch_latest_patch()? } catch {
+        HttpError { message, .. } => {
+            err_ln("error: failed to fetch latest patch: $message")
+            return 1u8
+        },
+        std.json.Bad { .. } => {
+            err_ln("error: failed to parse Data Dragon versions.json")
+            return 1u8
+        },
+    }
+
+    let cat = try { load_catalog(patch)? } catch {
+        HttpError { message, .. } => {
+            err_ln("error: failed to load Data Dragon catalog: $message")
+            return 1u8
+        },
+        std.json.Bad { .. } => {
+            err_ln("error: failed to parse Data Dragon catalog JSON")
+            return 1u8
+        },
+    }
+
+    let ov = try { fetch_champion_overview(patch, champ_id, role, tier)? } catch {
+        HttpError { message, .. } => {
+            err_ln("error: failed to fetch OP.GG overview: $message")
+            return 1u8
+        },
+        std.json.Bad { .. } => {
+            err_ln("error: failed to parse OP.GG overview JSON")
+            return 1u8
+        },
+    }
+
+    let mu = try { fetch_matchup_analytics(champ_id, role, enemy_id, tier)? } catch {
+        HttpError { message, .. } => {
+            err_ln("error: failed to fetch OP.GG matchup: $message")
+            return 1u8
+        },
+        std.json.Bad { .. } => {
+            err_ln("error: failed to parse OP.GG matchup JSON")
+            return 1u8
+        },
+    }
+
+    let c_name = champ_name(cat, champ_id)
+    let e_name = champ_name(cat, enemy_id)
+
+    out_ln("=== lolalolxd Live Source Check ===")
+    out_ln("Patch:    $patch")
+    out_ln("Champion: $c_name (ID $champ_id) | Role: ${role.display_name()} | Tier: ${tier.display_name()}")
+    out_ln("Overview: OP.GG Tier ${ov.opgg_tier} (Rank #${ov.opgg_rank}) | WR ${format_pct(ov.stats.win_rate)} | PR ${format_pct(ov.stats.pick_rate)} | BR ${format_pct(ov.stats.ban_rate)} | Games ${ov.stats.play}")
+    out_ln("")
+    out_ln("Matchup:  $c_name vs $e_name (ID $enemy_id)")
+    out_ln("  WR: ${format_pct(mu.win_rate)} | Verdict: ${mu.verdict} | Games: ${mu.play}")
+    out_ln("  Solo Kills: ${mu.lane_solo_kill} vs ${mu.enemy_lane_solo_kill} | 1st Tower: ${format_mmss(mu.first_tower_secs)} | Plates: ${mu.turret_plate_destroy}")
+    if !mu.insight.is_empty() {
+        out_ln("  Insight: ${mu.insight}")
+    }
+    out_ln("")
+
+    if select_best_rune_build(ov.stats.rune_builds.view_of(), false) is .Some(b) {
+        let p_tree = style_name(cat, b.primary_style_id)
+        let s_tree = style_name(cat, b.sub_style_id)
+        out_ln("Top Rune Page: $p_tree / $s_tree (WR ${format_pct(b.win_rate)} | PR ${format_pct(b.pick_rate)} | Games ${b.play})")
+        for i in 0..b.selected_perk_ids.len() {
+            let pid = b.selected_perk_ids[i]
+            let pname = rune_name(cat, pid)
+            let slot_lbl = if i == 0 {
+                "Keystone"
+            } else if i < 4 {
+                "Primary "
+            } else if i < 6 {
+                "Secondary"
+            } else {
+                "Shard   "
+            }
+            out_ln("  $slot_lbl: $pname ($pid)")
+        }
+    } else {
+        out_ln("Top Rune Page: (none returned)")
+    }
+
+    if !ov.stats.spell_builds.is_empty() {
+        let sp = ov.stats.spell_builds[0]
+        let sp_line = ""
+        for i in 0..sp.spell_ids.len() {
+            if i > 0 {
+                sp_line = "$sp_line + "
+            }
+            sp_line = "$sp_line${summoner_spell_name(sp.spell_ids[i])}"
+        }
+        out_ln("Summoner Spells: $sp_line (WR ${format_pct(sp.win_rate)})")
+    }
+
+    0u8
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    out_ln("$APP_NAME v$APP_VERSION")
+    out_ln("Usage:")
+    out_ln("  lolalolxd-cli.exe                                Launch desktop companion GUI")
+    out_ln("  lolalolxd-cli.exe --capture-screenshots <dir>    Render native GPU screenshots for QA")
+    out_ln("  lolalolxd-cli.exe --version                      Print application version")
+    out_ln("  lolalolxd-cli.exe --check-sources [id] [role] [enemy_id] [tier]")
+    out_ln("  lolalolxd-cli.exe --check-update [--update-url <HTTPS_URL>]")
+    out_ln("  lolalolxd-cli.exe --update [--silent] [--update-url <HTTPS_URL>]")
+    out_ln("  lolalolxd-cli.exe --set-update-url <HTTPS_URL>   Configure automatic update feed")
+}
+
+fn find_flag_value(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cleanup_old_binary()
+        let args = std.os.args()
+        if args.len() > 0 {
+            let cmd = args[0]
+            if cmd == "--version" || cmd == "-V" {
+                out_ln("$APP_NAME v$APP_VERSION")
+                return 0u8
+            }
+            if cmd == "--help" || cmd == "-h" {
+                print_usage()
+                return 0u8
+            }
+            if cmd == "--set-update-url" {
+                if args.len() < 2 {
+                    err_ln("error: missing URL for --set-update-url")
+                    return 1u8
+                }
+                let url = args[1]
+                if !is_allowed_update_url(url) {
+                    err_ln("error: update URL must use https:// (or http://127.0.0.1 / localhost for testing)")
+                    return 1u8
+                }
+                let saved = try {
+                    save_update_config(UpdateConfig { feed_url: url.clone(), auto_check: true })?
+                    true
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        err_ln("error: failed to save update config ($kind): $path")
+                        false
+                    },
+                }
+                if !saved {
+                    return 1u8
+                }
+                out_ln("Configured update feed: $url")
+                return 0u8
+            }
+            if cmd == "--check-update" {
+                let url_override = find_flag_value(args.view_of(), "--update-url")
+                provide { LiveCurl } {
+                    match check_for_update(url_override) {
+                        UpdateCheckOutcome.NotConfigured => {
+                            out_ln("No update feed configured (set one with --set-update-url <HTTPS_URL>).")
+                            return 0u8
+                        },
+                        UpdateCheckOutcome.UpToDate { current } => {
+                            out_ln("$APP_NAME is up to date (v$current).")
+                            return 0u8
+                        },
+                        UpdateCheckOutcome.Available { manifest } => {
+                            out_ln("Update available: ${manifest.version} (${manifest.url})")
+                            if !manifest.notes.is_empty() {
+                                out_ln("Notes: ${manifest.notes}")
+                            }
+                            return 0u8
+                        },
+                        UpdateCheckOutcome.Error { message } => {
+                            err_ln("error: $message")
+                            return 1u8
+                        },
+                    }
+                }
+            }
+            if cmd == "--update" {
+                let silent = has_flag(args.view_of(), "--silent")
+                let url_override = find_flag_value(args.view_of(), "--update-url")
+                provide { LiveCurl } {
+                    let res = perform_self_update(url_override)
+                    if !silent {
+                        if res.ok {
+                            out_ln(res.message)
+                        } else {
+                            err_ln("error: ${res.message}")
+                        }
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+            }
+            if cmd == "--capture-screenshots" {
+                let dir = if args.len() > 1 { args[1].clone() } else { "screenshots" }
+                let env_snap = capture_env_snapshot()
+                provide { std.tasks.PoolTasks } {
+                    let exit_code: u8 = 0u8
+                    let api_ch: std.sync.Channel<ApiReq> = std.sync.Channel.new(0)
+                    let img_ch: std.sync.Channel<ImgReq> = std.sync.Channel.new(0)
+                    let res_ch: std.sync.Channel<WorkerEvent> = std.sync.Channel.new(0)
+                    let api_sink = api_ch.sink()
+                    let img_sink = img_ch.sink()
+                    let res_sink = res_ch.sink()
+                    scope {
+                        let api_task = fork {
+                            provide { WorkerEnv(env_snap.clone()), LiveCurl } {
+                                run_api_worker(api_ch, res_sink)
+                            }
+                        }
+                        let img_task = fork {
+                            provide { WorkerEnv(env_snap.clone()) } {
+                                run_img_worker(img_ch, res_sink)
+                            }
+                        }
+                        provide { ui.WindowHost, Win32KeyState } {
+                            exit_code = run_ui_loop(.Some(dir), api_sink, img_sink, res_ch)
+                        }
+                        std.sync.Sink.release(move api_sink)
+                        std.sync.Sink.release(move img_sink)
+                        let _ = std.tasks.Task.join(move api_task)
+                        let _ = std.tasks.Task.join(move img_task)
+                    }
+                    std.sync.Sink.release(move res_sink)
+                    std.sync.Channel.release(move api_ch)
+                    std.sync.Channel.release(move img_ch)
+                    std.sync.Channel.release(move res_ch)
+                    return exit_code
+                }
+            }
+            if cmd == "--check-sources" {
+                provide { LiveCurl } {
+                    return run_check_sources(args.view_of())
+                }
+            }
+        }
+        let env_snap = capture_env_snapshot()
+        provide { std.tasks.PoolTasks } {
+            let exit_code: u8 = 0u8
+            let api_ch: std.sync.Channel<ApiReq> = std.sync.Channel.new(0)
+            let img_ch: std.sync.Channel<ImgReq> = std.sync.Channel.new(0)
+            let res_ch: std.sync.Channel<WorkerEvent> = std.sync.Channel.new(0)
+            let api_sink = api_ch.sink()
+            let img_sink = img_ch.sink()
+            let res_sink = res_ch.sink()
+            scope {
+                let api_task = fork {
+                    provide { WorkerEnv(env_snap.clone()), LiveCurl } {
+                        run_api_worker(api_ch, res_sink)
+                    }
+                }
+                let img_task = fork {
+                    provide { WorkerEnv(env_snap.clone()) } {
+                        run_img_worker(img_ch, res_sink)
+                    }
+                }
+                provide { ui.WindowHost, Win32KeyState } {
+                    exit_code = run_ui_loop(.None, api_sink, img_sink, res_ch)
+                }
+                std.sync.Sink.release(move api_sink)
+                std.sync.Sink.release(move img_sink)
+                let _ = std.tasks.Task.join(move api_task)
+                let _ = std.tasks.Task.join(move img_task)
+            }
+            std.sync.Sink.release(move res_sink)
+            std.sync.Channel.release(move api_ch)
+            std.sync.Channel.release(move img_ch)
+            std.sync.Channel.release(move res_ch)
+            exit_code
+        }
+    }
+}

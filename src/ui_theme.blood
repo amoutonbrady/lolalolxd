@@ -1,0 +1,648 @@
+namespace lolalolxd
+
+// Obsidian, Warm Bone, Surgical Crimson & Antique Gold Design System (v0.6.0).
+// Tonal surface hierarchy, squircle geometry, zero border spam, optically centered
+// Cap-trimmed typography, and mathematically aspect-locked image primitives.
+
+// --- Custom Typography Slots (bundled OFL Inter + Barlow Condensed + JetBrains Mono) ---
+// Registered strictly via resolve_font_path with Windows hinted fallbacks.
+pub const FACE_UI_REG: u8 = ui.FACE_USER + 0u8
+pub const FACE_UI_MED: u8 = ui.FACE_USER + 1u8
+pub const FACE_UI_SEMI: u8 = ui.FACE_USER + 2u8
+pub const FACE_UI_BOLD: u8 = ui.FACE_USER + 3u8
+pub const FACE_DISP_SEMI: u8 = ui.FACE_USER + 4u8
+pub const FACE_DISP_BOLD: u8 = ui.FACE_USER + 5u8
+pub const FACE_NUM_MONO: u8 = ui.FACE_USER + 6u8
+pub const FACE_KBD_MONO: u8 = ui.FACE_USER + 6u8
+
+fn add_font_or_fallback(mut fs: ui.app.FontSet, slot: u8, file: str, fallback_family: str, fallback_weight: u8) needs { std.sys.Fs, std.sys.Env } {
+    if resolve_font_path(file) is .Some(path) {
+        fs.add(slot, path, 0u8)
+    } else {
+        fs.add(slot, fallback_family, fallback_weight)
+    }
+}
+
+pub fn build_app_font_set() -> ui.app.FontSet needs { std.sys.Fs, std.sys.Env } {
+    let fs = ui.app.FontSet {}
+    add_font_or_fallback(mut fs, FACE_UI_REG, "Inter-Regular.ttf", "Segoe UI", 0u8)
+    add_font_or_fallback(mut fs, FACE_UI_MED, "Inter-Medium.ttf", "Segoe UI", 1u8)
+    add_font_or_fallback(mut fs, FACE_UI_SEMI, "Inter-SemiBold.ttf", "Segoe UI", 2u8)
+    add_font_or_fallback(mut fs, FACE_UI_BOLD, "Inter-Bold.ttf", "Segoe UI", 3u8)
+    add_font_or_fallback(mut fs, FACE_DISP_SEMI, "BarlowCondensed-SemiBold.ttf", "Bahnschrift", 2u8)
+    add_font_or_fallback(mut fs, FACE_DISP_BOLD, "BarlowCondensed-Bold.ttf", "Bahnschrift", 3u8)
+    add_font_or_fallback(mut fs, FACE_NUM_MONO, "JetBrainsMono-Medium.ttf", "Cascadia Mono", 1u8)
+    fs
+}
+
+// --- Aspect-Preserving Texture Entry ---
+@derive(Copy)
+pub struct TexEntry {
+    pub id: ui.ImageId,
+    pub w: u64,
+    pub h: u64,
+}
+
+pub fn cover_dims(box_w: f32, box_h: f32, nat_w: u64, nat_h: u64) -> (f32, f32) {
+    if nat_w == 0 || nat_h == 0 || box_w <= 0.0 || box_h <= 0.0 {
+        return (box_w, box_h)
+    }
+    let nat_r = nat_w.to_f32() / nat_h.to_f32()
+    let box_r = box_w / box_h
+    if box_r > nat_r {
+        (box_w, box_w / nat_r)
+    } else {
+        (box_h * nat_r, box_h)
+    }
+}
+
+pub fn contain_dims(max_w: f32, max_h: f32, nat_w: u64, nat_h: u64) -> (f32, f32) {
+    if nat_w == 0 || nat_h == 0 || max_w <= 0.0 || max_h <= 0.0 {
+        return (max_w, max_h)
+    }
+    let sx = max_w / nat_w.to_f32()
+    let sy = max_h / nat_h.to_f32()
+    let scale = if sx < sy { sx } else { sy }
+    (nat_w.to_f32() * scale, nat_h.to_f32() * scale)
+}
+
+// --- Tonal Obsidian Palette ---
+fn col_chrome() -> ui.Color { ui.Color.srgb(9, 9, 12, 1.0) }
+fn col_canvas() -> ui.Color { ui.Color.srgb(13, 13, 17, 1.0) }
+fn col_surface() -> ui.Color { ui.Color.srgb(20, 20, 26, 1.0) }
+fn col_surface_alt() -> ui.Color { ui.Color.srgb(23, 23, 30, 1.0) }
+fn col_elev() -> ui.Color { ui.Color.srgb(27, 27, 35, 1.0) }
+fn col_hover() -> ui.Color { ui.Color.srgb(36, 36, 47, 1.0) }
+fn col_active_tint() -> ui.Color { ui.Color.srgb(225, 45, 57, 0.16) }
+
+fn col_line() -> ui.Color { ui.Color.srgb(255, 255, 255, 0.055) }
+fn col_line_hi() -> ui.Color { ui.Color.srgb(255, 255, 255, 0.10) }
+fn col_line_crimson() -> ui.Color { ui.Color.srgb(225, 45, 57, 0.48) }
+fn col_line_gold() -> ui.Color { ui.Color.srgb(212, 175, 99, 0.45) }
+
+fn col_ink() -> ui.Color { ui.Color.srgb(244, 242, 238, 1.0) }
+fn col_ink_soft() -> ui.Color { ui.Color.srgb(184, 179, 173, 1.0) }
+fn col_ink_muted() -> ui.Color { ui.Color.srgb(125, 120, 117, 1.0) }
+
+// High-contrast HUD inks (always crisp over translucent game overlays).
+fn hud_ink() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+fn hud_ink_soft() -> ui.Color { ui.Color.srgb(232, 228, 220, 1.0) }
+fn hud_ink_muted() -> ui.Color { ui.Color.srgb(192, 186, 180, 1.0) }
+
+fn col_crimson() -> ui.Color { ui.Color.srgb(225, 45, 57, 1.0) }
+fn col_crimson_hi() -> ui.Color { ui.Color.srgb(248, 72, 84, 1.0) }
+fn col_gold() -> ui.Color { ui.Color.srgb(212, 175, 99, 1.0) }
+fn col_gold_hi() -> ui.Color { ui.Color.srgb(236, 203, 126, 1.0) }
+
+fn col_ok() -> ui.Color { ui.Color.srgb(61, 214, 152, 1.0) }
+fn col_warn() -> ui.Color { ui.Color.srgb(240, 180, 67, 1.0) }
+fn col_bad() -> ui.Color { ui.Color.srgb(242, 95, 104, 1.0) }
+fn col_blue() -> ui.Color { ui.Color.srgb(96, 178, 245, 1.0) }
+fn col_red() -> ui.Color { ui.Color.srgb(236, 94, 104, 1.0) }
+
+// --- Semantic Helpers ---
+fn wr_color(rate: f64) -> ui.Color {
+    if rate >= 0.525 {
+        col_ok()
+    } else if rate >= 0.505 {
+        ui.Color.srgb(88, 218, 162, 1.0)
+    } else if rate >= 0.495 {
+        col_ink_soft()
+    } else if rate >= 0.48 {
+        col_warn()
+    } else {
+        col_bad()
+    }
+}
+
+fn opgg_tier_label(tier: u64) -> str {
+    match tier {
+        1 => "S+",
+        2 => "A",
+        3 => "B",
+        4 => "C",
+        5 => "D",
+        _ => "T$tier",
+    }
+}
+
+fn opgg_tier_color(tier: u64) -> ui.Color {
+    match tier {
+        1 => col_gold_hi(),
+        2 => col_ok(),
+        3 => col_blue(),
+        4 => col_warn(),
+        _ => col_ink_muted(),
+    }
+}
+
+fn skill_key_color(key: str) -> ui.Color {
+    let k = std.text.upper(key.trim())
+    if k == "Q" {
+        ui.Color.srgb(96, 186, 245, 1.0)
+    } else if k == "W" {
+        ui.Color.srgb(61, 214, 152, 1.0)
+    } else if k == "E" {
+        ui.Color.srgb(240, 188, 86, 1.0)
+    } else if k == "R" {
+        col_crimson_hi()
+    } else {
+        col_ink_muted()
+    }
+}
+
+fn rank_tier_color(tier: str) -> ui.Color {
+    let u = std.text.upper(tier.trim())
+    if u == "CHALLENGER" {
+        ui.Color.srgb(244, 200, 116, 1.0)
+    } else if u == "GRANDMASTER" {
+        ui.Color.srgb(242, 95, 104, 1.0)
+    } else if u == "MASTER" {
+        ui.Color.srgb(198, 128, 255, 1.0)
+    } else if u == "DIAMOND" {
+        ui.Color.srgb(112, 178, 255, 1.0)
+    } else if u == "EMERALD" {
+        ui.Color.srgb(52, 211, 153, 1.0)
+    } else if u == "PLATINUM" {
+        ui.Color.srgb(72, 198, 212, 1.0)
+    } else if u == "GOLD" {
+        col_gold_hi()
+    } else if u == "SILVER" {
+        ui.Color.srgb(192, 200, 212, 1.0)
+    } else if u == "BRONZE" {
+        ui.Color.srgb(205, 133, 92, 1.0)
+    } else if u == "IRON" {
+        ui.Color.srgb(142, 136, 134, 1.0)
+    } else {
+        col_ink_muted()
+    }
+}
+
+fn kda_ratio_color(kda: f64, perfect: bool) -> ui.Color {
+    if perfect || kda >= 4.0 {
+        col_gold_hi()
+    } else if kda >= 3.0 {
+        col_ok()
+    } else if kda >= 2.0 {
+        col_ink_soft()
+    } else if kda > 0.0 {
+        col_bad()
+    } else {
+        col_ink_muted()
+    }
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let count: u64 = 0
+    for _c in s.chars() {
+        count += 1
+        if count > max_chars {
+            break
+        }
+    }
+    if count <= max_chars {
+        return s.clone()
+    }
+    let keep = if max_chars > 1 { max_chars - 1 } else { 1 }
+    let byte_idx: u64 = 0
+    let seen: u64 = 0
+    for _c in s.chars() {
+        if seen >= keep {
+            break
+        }
+        let dec = std.text.decode_char(s, byte_idx)
+        byte_idx += dec.len
+        seen += 1
+    }
+    let safe_end = s.floor_char_boundary(byte_idx)
+    "${s[0..safe_end]}…"
+}
+
+fn ascii_upper_str(cp: u32) -> str {
+    if cp >= 97 && cp <= 122 {
+        std.text.from_utf8([((cp - 32).to_u8())]) ?? "?"
+    } else if (cp >= 65 && cp <= 90) || (cp >= 48 && cp <= 57) {
+        std.text.from_utf8([(cp.to_u8())]) ?? "?"
+    } else {
+        ""
+    }
+}
+
+pub fn champ_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let words = trimmed.split(" ")
+    if words.len() >= 2 {
+        let a = ""
+        let b = ""
+        for cp in words[0].chars() {
+            let s = ascii_upper_str(cp)
+            if !s.is_empty() { a = s; break }
+        }
+        for cp in words[1].chars() {
+            let s = ascii_upper_str(cp)
+            if !s.is_empty() { b = s; break }
+        }
+        if !a.is_empty() && !b.is_empty() {
+            return "$a$b"
+        }
+    }
+    let out = ""
+    let count: u64 = 0
+    for cp in trimmed.chars() {
+        let s = ascii_upper_str(cp)
+        if !s.is_empty() {
+            out = "$out$s"
+            count += 1
+            if count >= 2 { break }
+        }
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+// --- Typography Helpers ---
+fn font_display(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_DISP_BOLD)
+}
+
+fn font_display_center(size: f32) -> ui.Font {
+    ui.Font.aligned(size, FACE_DISP_BOLD, .Center)
+}
+
+fn font_display_semi(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_DISP_SEMI)
+}
+
+fn font_ui(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_UI_REG)
+}
+
+fn font_ui_med(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_UI_MED)
+}
+
+fn font_ui_semi(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_UI_SEMI)
+}
+
+fn font_ui_bold(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_UI_BOLD)
+}
+
+fn font_label(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_UI_SEMI)
+}
+
+fn font_label_center(size: f32) -> ui.Font {
+    ui.Font.aligned(size, FACE_UI_SEMI, .Center)
+}
+
+fn font_kbd(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_KBD_MONO)
+}
+
+fn font_num(size: f32) -> ui.Font {
+    ui.Font.sized(size, FACE_NUM_MONO)
+}
+
+fn font_num_center(size: f32) -> ui.Font {
+    ui.Font.aligned(size, FACE_NUM_MONO, .Center)
+}
+
+fn st_cap_text<M>(mut v: ui.View<M>, font: ui.Font, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: font, color: .Some(color), text_trim: ui.TextTrim.Cap })
+}
+
+// --- Structural & Tonal Surface Primitives ---
+fn draw_h_rule<M>(mut v: ui.View<M>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(col_line()) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+fn draw_v_rule<M>(mut v: ui.View<M>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(col_line()) })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: 1.0 }, h: .Fill })
+}
+
+fn draw_dot<M>(mut v: ui.View<M>, key: str, color: ui.Color, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: ui.CornerShape.Circle })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size } })
+    v.decorative()
+}
+
+fn draw_card_style<M>(mut v: ui.View<M>, pad_x: f32, pad_y: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_surface()),
+        corners: ui.CornerShape.Squircle,
+        radius: 10.0,
+        pad: ui.Insets.xy(pad_x, pad_y),
+    })
+}
+
+// Borderless tonal capsule tag with optically centered Cap-trimmed text.
+fn draw_sharp_tag<M>(mut v: ui.View<M>, key: str, label: str, fg: ui.Color, bg: ui.Color, _brd: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let txt_st = st_cap_text(mut v, font_label_center(11.0), fg)
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+// Subtle borderless keyboard hint chip.
+fn draw_kbd_chip<M>(mut v: ui.View<M>, key: str, label: str, fg: ui.Color, bg: ui.Color, _brd: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        corners: ui.CornerShape.Squircle,
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let txt_st = st_cap_text(mut v, font_kbd(10.5), fg)
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.text("k", label, txt_st)
+    }
+}
+
+// Zero-distortion aspect-cover image inside a clipped fixed container.
+fn draw_image_cover<M>(
+    mut v: ui.View<M>,
+    key: str,
+    box_w: f32,
+    box_h: f32,
+    tex: TexEntry,
+    focal_y: f32,
+    opacity: f32,
+) {
+    let (dw, dh) = cover_dims(box_w, box_h, tex.w, tex.h)
+    let j: ui.Justify = if focal_y <= 0.25 {
+        .Start
+    } else if focal_y >= 0.75 {
+        .End
+    } else {
+        .Center
+    }
+    let wrap_st = v.style(ui.Style { clip_children: true })
+    let img_st = v.style(ui.Style { opacity: opacity })
+    v.col(key, ui.Box { style: wrap_st, w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, align: .Center, justify: j }) { mut v =>
+        v.image_styled("im", ui.Size { w: dw, h: dh }, tex.id, img_st)
+    }
+}
+
+// Zero-distortion aspect-contain image centered in a square box.
+fn draw_image_contain<M>(
+    mut v: ui.View<M>,
+    key: str,
+    max_sz: f32,
+    tex: TexEntry,
+    opacity: f32,
+) {
+    let (dw, dh) = contain_dims(max_sz, max_sz, tex.w, tex.h)
+    let img_st = v.style(ui.Style { opacity: opacity })
+    v.row(key, ui.Box { w: .Fixed { pt: max_sz }, h: .Fixed { pt: max_sz }, align: .Center, justify: .Center }) { mut v =>
+        v.image_styled("im", ui.Size { w: dw, h: dh }, tex.id, img_st)
+    }
+}
+
+// Crisp squircle portrait (no harsh double-border over Riot icons).
+fn draw_portrait_frame<M>(
+    mut v: ui.View<M>,
+    key: str,
+    img_opt: Option<TexEntry>,
+    fallback_txt: str,
+    size: f32,
+    border_col: ui.Color,
+    radius: f32,
+) {
+    let show_ring = border_col.a > 0.35
+    match img_opt {
+        .Some(tex) => {
+            let st = v.style(ui.Style {
+                corners: ui.CornerShape.Squircle,
+                radius: radius,
+                border_w: if show_ring { 1.5 } else { 0.0 },
+                border: if show_ring { .Some(border_col) } else { .None },
+                clip_children: true,
+            })
+            let (dw, dh) = cover_dims(size, size, tex.w, tex.h)
+            v.row(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+                v.image("im", ui.Size { w: dw, h: dh }, tex.id)
+            }
+        },
+        .None => {
+            let st = v.style(ui.Style {
+                bg: .Some(col_elev()),
+                corners: ui.CornerShape.Squircle,
+                radius: radius,
+            })
+            let fsz = if size >= 44.0 { 16.0 } else { 11.5 }
+            let txt_st = st_cap_text(mut v, font_display_center(fsz), col_gold_hi())
+            v.row(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+                v.text("fb", fallback_txt, txt_st)
+            }
+        },
+    }
+}
+
+// Circular rune well with undistorted, mathematically centered contain icon.
+fn draw_rune_orb<M>(
+    mut v: ui.View<M>,
+    key: str,
+    img_opt: Option<TexEntry>,
+    fallback_txt: str,
+    size: f32,
+    active: bool,
+    ring_col: ui.Color,
+) {
+    let alpha: f32 = if active { 1.0 } else { 0.28 }
+    let bg_col = if active { col_elev() } else { col_chrome().with_alpha(0.55) }
+    let brd_w: f32 = if active { 2.0 } else { 0.0 }
+    let inner_sz = if active { size - 6.0 } else { size - 4.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg_col),
+        corners: ui.CornerShape.Circle,
+        border_w: brd_w,
+        border: if active { .Some(ring_col) } else { .None },
+        hover_bg: .Some(col_hover()),
+        clip_children: true,
+    })
+    match img_opt {
+        .Some(tex) => {
+            v.row(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+                draw_image_contain(mut v, "im", inner_sz, tex, alpha)
+            }
+        },
+        .None => {
+            let txt_st = st_cap_text(mut v, font_num_center(if size >= 40.0 { 11.0 } else { 9.5 }), if active { col_ink() } else { col_ink_muted() })
+            v.row(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+                v.text("fb", fallback_txt, txt_st)
+            }
+        },
+    }
+}
+
+// Left rail navigation item with crisp vector icon & sliding crimson indicator.
+fn draw_rail_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon_kind: u8,
+    label: str,
+    shortcut: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if active { col_active_tint() } else { ui.Color.clear() }),
+        hover_bg: .Some(col_hover()),
+        pressed_bg: .Some(col_crimson().with_alpha(0.24)),
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 10.0),
+    })
+    let ic_col = if active { col_crimson_hi() } else { col_ink_muted() }
+    let lbl_st = v.style(ui.Style {
+        font: if active { font_ui_semi(13.5) } else { font_ui_med(13.5) },
+        color: .Some(if active { col_ink() } else { col_ink_soft() }),
+        hover_color: .Some(col_ink()),
+        text_trim: ui.TextTrim.Cap,
+        inherit_hover: true,
+    })
+
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Fixed { pt: 40.0 }, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        if active {
+            let ind = v.style(ui.Style { bg: .Some(col_crimson_hi()), corners: ui.CornerShape.Capsule })
+            v.rect("rail_bar", ui.Box { style: ind, w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 } })
+            v.shared("rail_ind")
+        } else {
+            v.rect("rail_sp", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 } })
+        }
+        draw_nav_icon(mut v, "ic", icon_kind, ic_col)
+        v.text("lbl", label, lbl_st)
+        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+        v.text("k", shortcut, st_cap_text(mut v, font_kbd(11.0), if active { col_crimson_hi() } else { col_ink_muted().with_alpha(0.7) }))
+    }
+}
+
+// Borderless tonal segmented pill with optical Cap-trimmed centering.
+fn draw_seg_pill(
+    mut v: ui.View<Msg>,
+    key: str,
+    shared_tag: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let outer_st = v.style(ui.Style {
+        corners: ui.CornerShape.Squircle,
+        radius: 6.0,
+        hover_bg: .Some(col_hover()),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: if active { font_ui_bold(11.5) } else { font_ui_semi(11.5) },
+        color: .Some(if active { ui.Color.srgb(255, 250, 248, 1.0) } else { col_ink_muted() }),
+        hover_color: .Some(col_ink()),
+        text_trim: ui.TextTrim.Cap,
+        inherit_hover: true,
+    })
+
+    v.stack(key, ui.Box { style: outer_st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        if active {
+            let bg = v.style(ui.Style { bg: .Some(col_crimson()), corners: ui.CornerShape.Squircle, radius: 6.0 })
+            v.rect("seg_bg", ui.Box { style: bg, w: .Fill, h: .Fill })
+            v.shared(shared_tag)
+        }
+        v.row("in", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(12.0, 0.0), align: .Center, justify: .Center }) { mut v =>
+            v.text("l", label, lbl_st)
+        }
+    }
+}
+
+// Sleek antique-gold gradient squircle CTA with soft shadow and Cap-trimmed text.
+fn draw_chamfer_gold_cta(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    shortcut: str,
+    w: f32,
+    move msg: Msg,
+) {
+    let h: f32 = 38.0
+    let dark = ui.Color.srgb(22, 16, 8, 1.0)
+    let btn_st = v.style(ui.Style {
+        corners: ui.CornerShape.Squircle,
+        radius: 8.0,
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(238, 207, 134, 1.0),
+            to: ui.Color.srgb(198, 154, 68, 1.0),
+            vertical: true,
+            rim_alpha: 0.35,
+        }),
+        shadow_blur: 14.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.28,
+        hover_opacity: .Some(0.92),
+        pressed_opacity: .Some(0.82),
+    })
+    let txt_st = st_cap_text(mut v, font_display_center(14.5), dark)
+
+    v.row(key, ui.Box { style: btn_st, w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, txt_st)
+        if !shortcut.is_empty() {
+            draw_kbd_chip(mut v, "k", shortcut, dark, ui.Color.srgb(22, 16, 8, 0.14), ui.Color.clear())
+        }
+    }
+}
+
+// Clean borderless capsule toggle switch.
+fn draw_hairline_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    on: bool,
+    move msg: Msg,
+) {
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(col_hover().with_alpha(0.6)),
+        corners: ui.CornerShape.Squircle,
+        radius: 7.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+    })
+    let lbl_st = st_cap_text(mut v, font_ui_med(13.0), if on { col_ink() } else { col_ink_soft() })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if on { col_crimson() } else { col_elev() }),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.all(2.5),
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(if on { ui.Color.srgb(255, 250, 248, 1.0) } else { col_ink_muted() }),
+        corners: ui.CornerShape.Circle,
+    })
+
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("l", label, lbl_st)
+        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+        v.row(
+            "tr",
+            ui.Box {
+                style: track_st,
+                w: .Fixed { pt: 34.0 },
+                h: .Fixed { pt: 19.0 },
+                align: .Center,
+                justify: if on { .End } else { .Start },
+            },
+        ) { mut v =>
+            v.rect("kn", ui.Box { style: knob_st, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } })
+        }
+    }
+}

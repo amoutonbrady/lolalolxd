@@ -1,0 +1,245 @@
+namespace lolalolxd
+
+// Unit tests for AI Off-Meta Build Advisor prompt generation, parsing, and mocked providers.
+
+fn ai_test_request() -> AiBuildRequest {
+    AiBuildRequest {
+        patch: "16.24.1",
+        champion_id: 12,
+        champion_name: "Alistar",
+        role: Role.Mid,
+        opponent_name: "Ahri",
+        game_mode: "CLASSIC",
+        allies: ["Lee Sin", "Jinx"],
+        enemies: ["Zed", "Lux"],
+        goal: "Maximum AP one-shot burst combo",
+    }
+}
+
+fn ai_test_catalog() -> StaticCatalog {
+    StaticCatalog {
+        version: "16.24.1",
+        champions: [
+            ChampionInfo { id: 12, key: "Alistar", name: "Alistar", title: "the Minotaur" },
+            ChampionInfo { id: 81, key: "Ezreal", name: "Ezreal", title: "the Prodigal Explorer" },
+        ],
+    }
+}
+
+test "ai provider defaults and labels" {
+    assert default_endpoint_for_provider(AiProvider.Ollama) == "http://127.0.0.1:11434/v1/chat/completions"
+    assert default_endpoint_for_provider(AiProvider.OpenAi) == "https://api.openai.com/v1/chat/completions"
+    assert default_endpoint_for_provider(AiProvider.Gemini) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    assert default_endpoint_for_provider(AiProvider.Custom) == "http://127.0.0.1:1234/v1/chat/completions"
+
+    assert default_model_for_provider(AiProvider.Ollama) == "llama3.1"
+    assert default_model_for_provider(AiProvider.OpenAi) == "gpt-4o-mini"
+    assert default_model_for_provider(AiProvider.Gemini) == "gemini-2.0-flash"
+    assert default_model_for_provider(AiProvider.Custom) == "local-model"
+
+    assert !ai_provider_label(AiProvider.Ollama).is_empty()
+    assert !ai_provider_label(AiProvider.OpenAi).is_empty()
+    assert !ai_provider_label(AiProvider.Gemini).is_empty()
+    assert !ai_provider_label(AiProvider.Custom).is_empty()
+}
+
+test "build_ai_prompt includes request fields and JSON schema keys" {
+    let prompt = build_ai_prompt(ai_test_request())
+    assert prompt.contains("16.24.1")
+    assert prompt.contains("Alistar")
+    assert prompt.contains("Mid")
+    assert prompt.contains("Ahri")
+    assert prompt.contains("Lee Sin")
+    assert prompt.contains("Zed")
+    assert prompt.contains("Maximum AP one-shot burst combo")
+    assert prompt.contains("perk_ids")
+    assert prompt.contains("core_ids")
+    assert prompt.contains("skill_max")
+    assert prompt.contains("reasoning")
+}
+
+test "parse_ai_build_json handles markdown json fences and full fields" {
+    let raw = """
+    Here is your build:
+    ```json
+    {
+      "title": "Nuclear Cow Mid",
+      "archetype": "AP One-Shot",
+      "playstyle": "Flash Q-W burst into Lich Bane proc.",
+      "primary_style_id": 8100,
+      "sub_style_id": 8200,
+      "perk_ids": [8112, 8126, 8140, 8106, 8210, 8226, 5008, 5008, 5001],
+      "spell_ids": [4, 14],
+      "starter_ids": [1056, 2003, 2003],
+      "boots_id": 3020,
+      "core_ids": [3118, 3100, 4645],
+      "late_ids": [3089, 3135, 3157],
+      "skill_max": ["Q", "W", "E"],
+      "reasoning": "Huge AP ratios on Q and W delete squishy mages."
+    }
+    ```
+    """
+    let rec = parse_ai_build_json(raw, ai_test_request(), "OpenAI")
+    assert rec.ok
+    assert rec.error.is_empty()
+    assert rec.provider_label == "OpenAI"
+    assert rec.build.title == "Nuclear Cow Mid"
+    assert rec.build.archetype == "AP One-Shot"
+    assert rec.build.champion_id == 12
+    assert rec.build.champion_name == "Alistar"
+    assert rec.build.source == "AI Advisor (OpenAI)"
+    assert rec.build.runes.selected_perk_ids.len() == 9
+    assert rec.build.boots_id == 3020
+    assert rec.build.core_ids.len() == 3
+    assert rec.build.core_ids[0] == 3118
+    assert rec.build.late_ids.len() == 3
+    assert rec.build.skill_max.len() == 3
+    assert rec.build.skill_order.len() == 15
+    assert rec.reasoning.contains("AP ratios")
+}
+
+test "parse_ai_build_json fills sensible defaults on partial JSON" {
+    let raw = "{\"title\":\"Minimal Cow\"}"
+    let rec = parse_ai_build_json(raw, ai_test_request(), "Ollama (Local)")
+    assert rec.ok
+    assert rec.build.title == "Minimal Cow"
+    assert rec.build.runes.selected_perk_ids.len() == 9
+    assert rec.build.spell_ids.len() == 2
+    assert rec.build.boots_id == 3020
+    assert rec.build.skill_max.len() == 3
+    assert rec.build.skill_order.len() == 15
+}
+
+test "parse_ai_build_json fails cleanly when no JSON object present" {
+    let rec = parse_ai_build_json("sorry I cannot help with that", ai_test_request(), "OpenAI")
+    assert !rec.ok
+    assert !rec.error.is_empty()
+}
+
+test "request_ai_build works with mocked OpenAI-compatible response" {
+    let openai_resp = """
+    {
+      "choices": [
+        {
+          "message": {
+            "content": "```json\\n{\\"title\\":\\"AP Burst Alistar AI\\",\\"archetype\\":\\"AP Burst\\",\\"playstyle\\":\\"Burst combo mid.\\",\\"primary_style_id\\":8100,\\"sub_style_id\\":8200,\\"perk_ids\\":[8112,8126,8140,8106,8210,8226,5008,5008,5001],\\"spell_ids\\":[4,14],\\"starter_ids\\":[1056,2003,2003],\\"boots_id\\":3020,\\"core_ids\\":[3118,4646,4645],\\"late_ids\\":[3089,3135,3157],\\"skill_max\\":[\\"Q\\",\\"W\\",\\"E\\"],\\"reasoning\\":\\"Strong mid roam.\\"}\\n```"
+          }
+        }
+      ]
+    }
+    """
+    let cfg = AiConfig {
+        provider: AiProvider.OpenAi,
+        endpoint: "https://api.openai.com/v1/chat/completions",
+        model: "gpt-4o-mini",
+        api_key: "sk-test-key",
+    }
+    let req = AiBuildRequest {
+        patch: "16.24.1",
+        champion_id: 12,
+        champion_name: "",
+        role: Role.Mid,
+        opponent_name: "Ahri",
+    }
+    let routes: Vec<MockRoute> = [
+        MockRoute.any("api.openai.com/v1/chat/completions", 200, openai_resp),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), MockTransport(routes) } {
+        let rec = request_ai_build(cfg, req, ai_test_catalog())
+        assert rec.ok
+        assert rec.provider_label == "OpenAI"
+        assert rec.build.title == "AP Burst Alistar AI"
+        assert rec.build.champion_name == "Alistar"
+        assert rec.build.core_ids.len() == 3
+        assert rec.build.core_ids[1] == 4646
+        assert rec.reasoning == "Strong mid roam."
+    }
+}
+
+test "request_ai_build works with mocked Gemini response" {
+    let gemini_resp = """
+    {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "{\\"title\\":\\"Gemini AP Ezreal\\",\\"archetype\\":\\"AP Artillery\\",\\"playstyle\\":\\"Snipe with W-R.\\",\\"primary_style_id\\":8300,\\"sub_style_id\\":8200,\\"perk_ids\\":[8369,8304,8345,8347,8226,8210,5008,5008,5001],\\"spell_ids\\":[4,14],\\"starter_ids\\":[1056,2003,2003],\\"boots_id\\":3020,\\"core_ids\\":[3118,6655,4645],\\"late_ids\\":[3089,3100,3135],\\"skill_max\\":[\\"W\\",\\"E\\",\\"Q\\"],\\"reasoning\\":\\"Huge W+R AP scaling.\\"}"
+              }
+            ]
+          }
+        }
+      ]
+    }
+    """
+    let cfg = AiConfig {
+        provider: AiProvider.Gemini,
+        endpoint: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        model: "gemini-2.0-flash",
+        api_key: "gem-test-key",
+    }
+    let req = AiBuildRequest {
+        patch: "16.24.1",
+        champion_id: 81,
+        champion_name: "Ezreal",
+        role: Role.Mid,
+        opponent_name: "Lux",
+    }
+    let routes: Vec<MockRoute> = [
+        MockRoute.any("generateContent?key=gem-test-key", 200, gemini_resp),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), MockTransport(routes) } {
+        let rec = request_ai_build(cfg, req, ai_test_catalog())
+        assert rec.ok
+        assert rec.provider_label == "Gemini"
+        assert rec.build.title == "Gemini AP Ezreal"
+        assert rec.build.core_ids.len() == 3
+        assert rec.build.core_ids[0] == 3118
+        assert rec.build.skill_max[0] == "W"
+        assert rec.reasoning == "Huge W+R AP scaling."
+    }
+}
+
+test "save_ai_config and load_ai_config roundtrip with MemFs" {
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs() } {
+        let initial = load_ai_config()
+        assert initial.provider == AiProvider.Ollama
+        assert initial.model == "llama3.1"
+
+        let saved = AiConfig {
+            provider: AiProvider.OpenAi,
+            endpoint: "https://api.openai.com/v1/chat/completions",
+            model: "gpt-4o-mini",
+            api_key: "sk-roundtrip",
+        }
+        save_ai_config(saved)
+        let loaded = load_ai_config()
+        assert loaded.provider == AiProvider.OpenAi
+        assert loaded.endpoint == "https://api.openai.com/v1/chat/completions"
+        assert loaded.model == "gpt-4o-mini"
+        assert loaded.api_key == "sk-roundtrip"
+    }
+}
+
+test "resolve_effective_api_key prefers config then env var" {
+    let env_map = std.sys.EnvMap.from([
+        ("OPENAI_API_KEY", "env-openai"),
+        ("GEMINI_API_KEY", "env-gemini"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let direct = AiConfig { provider: AiProvider.OpenAi, api_key: "cfg-key" }
+        assert resolve_effective_api_key(direct) == "cfg-key"
+
+        let oai = AiConfig { provider: AiProvider.OpenAi, api_key: "" }
+        assert resolve_effective_api_key(oai) == "env-openai"
+
+        let gem = AiConfig { provider: AiProvider.Gemini, api_key: "" }
+        assert resolve_effective_api_key(gem) == "env-gemini"
+
+        let oll = AiConfig { provider: AiProvider.Ollama, api_key: "" }
+        assert resolve_effective_api_key(oll) == ""
+    }
+}

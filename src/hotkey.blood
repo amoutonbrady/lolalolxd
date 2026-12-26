@@ -1,0 +1,80 @@
+namespace lolalolxd
+
+// Read-only Win32 GetAsyncKeyState polling for reliable in-game overlay toggling
+// even when League of Legends (protected by Riot Vanguard / UIPI) has focus.
+// Zero hooks, zero injection, zero memory reading.
+
+pub extern service Win32KeyState {
+    fn get_async_key_state(vkey: i32) -> i16 = "GetAsyncKeyState";
+    fn get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW";
+    fn load_image_w(hinst: u64, name: u64, typ: u32, cx: i32, cy: i32, flags: u32) -> u64 = "LoadImageW";
+    fn find_window_w(cls: u64, @ptr title: [u8]) -> u64 = "FindWindowW";
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 = "SendMessageW";
+}
+
+pub fn apply_window_icon(title: str) needs { Win32KeyState } {
+    let wbuf: Vec<u8> = Vec.with_capacity(title.len() * 2 + 2)
+    for i in 0..title.len() {
+        wbuf.push(title.byte(i))
+        wbuf.push(0u8)
+    }
+    wbuf.push(0u8)
+    wbuf.push(0u8)
+    let hwnd = Win32KeyState.find_window_w(0u64, wbuf.view_of())
+    if hwnd == 0u64 {
+        return ()
+    }
+    let hinst = Win32KeyState.get_module_handle_w(0u64)
+    if hinst == 0u64 {
+        return ()
+    }
+    let hbig = Win32KeyState.load_image_w(hinst, 1u64, 1u32, 32i32, 32i32, 0u32)
+    if hbig != 0u64 {
+        let _ = Win32KeyState.send_message_w(hwnd, 0x0080u32, 1u64, hbig)
+    }
+    let hsmall = Win32KeyState.load_image_w(hinst, 1u64, 1u32, 16i32, 16i32, 0u32)
+    if hsmall != 0u64 {
+        let _ = Win32KeyState.send_message_w(hwnd, 0x0080u32, 0u64, hsmall)
+    }
+}
+
+pub const VK_SHIFT: i32 = 0x10
+pub const VK_CONTROL: i32 = 0x11
+pub const VK_MENU: i32 = 0x12
+pub const VK_X: i32 = 0x58
+pub const VK_F9: i32 = 0x78
+
+pub fn hotkey_combo_matches(
+    preset: MatchupHotkeyPreset,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    key_x: bool,
+    key_f9: bool,
+) -> bool {
+    match preset {
+        MatchupHotkeyPreset.CtrlX => ctrl && !shift && !alt && key_x,
+        MatchupHotkeyPreset.AltX => alt && !ctrl && !shift && key_x,
+        MatchupHotkeyPreset.CtrlShiftX => ctrl && shift && !alt && key_x,
+        MatchupHotkeyPreset.F9 => key_f9 && !ctrl && !shift && !alt,
+    }
+}
+
+pub fn poll_matchup_hotkey_down(preset: MatchupHotkeyPreset) -> bool needs { Win32KeyState } {
+    let ctrl = Win32KeyState.get_async_key_state(VK_CONTROL) < 0i16
+    let shift = Win32KeyState.get_async_key_state(VK_SHIFT) < 0i16
+    let alt = Win32KeyState.get_async_key_state(VK_MENU) < 0i16
+    let key_x = Win32KeyState.get_async_key_state(VK_X) < 0i16
+    let key_f9 = Win32KeyState.get_async_key_state(VK_F9) < 0i16
+    hotkey_combo_matches(preset, ctrl, shift, alt, key_x, key_f9)
+}
+
+pub fn step_hotkey_edge(armed: bool, now_down: bool, mut was_down: bool) -> bool {
+    if !armed {
+        was_down = false
+        return false
+    }
+    let triggered = now_down && !was_down
+    was_down = now_down
+    triggered
+}

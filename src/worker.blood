@@ -1,0 +1,351 @@
+namespace lolalolxd
+
+// Pure-Blood dual background OS-thread worker protocol.
+// Keeps ALL HTTP requests, LCU/Live Client polling, PowerShell fallback, and
+// pkg/image JPEG/PNG decoding strictly off the UI thread so animations run at
+// 60+ FPS and tab switches respond instantly.
+
+pub enum ApiReq {
+    LoadCatalog,
+    FetchOverview { gen: u64, patch: str, champ_id: u64, role: Role, tier: RankTier },
+    FetchMatchup { gen: u64, champ_id: u64, role: Role, enemy_id: u64, tier: RankTier },
+    FetchTierList { gen: u64, tier: RankTier },
+    PollLcuAndLive { cached_creds: Option<LcuCredentials>, want_live: bool, allow_powershell: bool },
+    FetchLiveScouting { creds: LcuCredentials },
+    ExportRunes { creds_hint: Option<LcuCredentials>, page_name: str, build: RuneBuild, export_key: str, force: bool, last_exported_key: str },
+    ExportSpells { creds_hint: Option<LcuCredentials>, spell1_id: u64, spell2_id: u64, export_key: str, force: bool, last_exported_key: str },
+    CheckUpdate,
+    ApplyUpdate,
+    DetectScreenBounds,
+    FetchAltRoleExotic { gen: u64, patch: str, champ_id: u64, main_role: Role, tier: RankTier, catalog: StaticCatalog },
+    GenerateAiBuild { gen: u64, config: AiConfig, req: AiBuildRequest, catalog: StaticCatalog },
+}
+
+pub enum ImgReq {
+    LoadLocalAssets,
+    FetchImage { tex_key: str, patch: str, file_name: str, url: str, max_w: u64, max_h: u64 },
+}
+
+pub enum WorkerEvent {
+    CatalogReady { patch: str, catalog: StaticCatalog },
+    CatalogFailed { message: str },
+    OverviewReady { gen: u64, overview: ChampOverview },
+    OverviewFailed { gen: u64 },
+    MatchupReady { gen: u64, matchup: MatchupAnalytics },
+    TierListReady { gen: u64, rows: Vec<TierListRow> },
+    TierListFailed { gen: u64 },
+    LcuAndLiveReady {
+        creds: Option<LcuCredentials>,
+        summoner_name: str,
+        phase: str,
+        champ_select: Option<ChampSelectState>,
+        live_game: Option<LiveGameState>,
+    },
+    LiveScoutingReady { game_id: u64, players: Vec<PlayerScouting> },
+    RuneExportDone { ok: bool, message: str, export_key: str },
+    SpellExportDone { ok: bool, message: str, export_key: str },
+    UpdateChecked { outcome_status: str, available: Option<UpdateManifest> },
+    UpdateApplied { ok: bool, updated: bool, message: str },
+    ImageReady { tex_key: str, img: DecodedImage },
+    ImageFailed { tex_key: str },
+    ScreenBoundsReady(ScreenBounds),
+    AltRoleExoticReady { gen: u64, build: Option<ExoticBuild> },
+    AiBuildReady { gen: u64, rec: AiBuildRecommendation },
+}
+
+fn send_event(res_sink: std.sync.Sink<WorkerEvent>, move ev: WorkerEvent) {
+    let _ = res_sink.try_send(move ev)
+}
+
+pub struct EnvSnapshot {
+    pub local_app: str = "",
+    pub temp_dir: str = "",
+    pub lockfile: str = "",
+}
+
+pub fn capture_env_snapshot() -> EnvSnapshot needs { std.sys.Env } {
+    EnvSnapshot {
+        local_app: std.sys.Env.var("LOCALAPPDATA") ?? "",
+        temp_dir: std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? ".",
+        lockfile: std.sys.Env.var("LOL_LOCKFILE") ?? "",
+    }
+}
+
+fn lookup_env_snapshot(env: EnvSnapshot, name: str) -> Option<str> {
+    if name == "LOCALAPPDATA" && !env.local_app.is_empty() {
+        .Some(env.local_app.clone())
+    } else if (name == "TEMP" || name == "TMP") && !env.temp_dir.is_empty() {
+        .Some(env.temp_dir.clone())
+    } else if name == "LOL_LOCKFILE" && !env.lockfile.is_empty() {
+        .Some(env.lockfile.clone())
+    } else {
+        .None
+    }
+}
+
+pub layer WorkerEnv(env: EnvSnapshot): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        lookup_env_snapshot(env, name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        match lookup_env_snapshot(env, name) {
+            .Some(v) => .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))),
+            .None => .None,
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+pub fn run_api_worker(
+    req_ch: std.sync.Channel<ApiReq>,
+    res_sink: std.sync.Sink<WorkerEvent>,
+) needs { HttpTransport, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    loop {
+            let req = try { req_ch.recv()? } catch {
+                std.sync.ChannelClosed { .. } => { break },
+            }
+            match move req {
+                ApiReq.LoadCatalog => {
+                    let p_opt: Option<str> = try { .Some(fetch_latest_patch()?) } catch { _ => .None }
+                    match p_opt {
+                        .Some(patch) => {
+                            let cat_opt: Option<StaticCatalog> = try { .Some(load_catalog(patch.clone())?) } catch { _ => .None }
+                            match cat_opt {
+                                .Some(cat) => send_event(res_sink, WorkerEvent.CatalogReady { patch: patch, catalog: cat }),
+                                .None => send_event(res_sink, WorkerEvent.CatalogFailed { message: "Failed to load Data Dragon catalog." }),
+                            }
+                        },
+                        .None => send_event(res_sink, WorkerEvent.CatalogFailed { message: "Failed to fetch latest patch." }),
+                    }
+                },
+                ApiReq.FetchOverview { gen, patch, champ_id, role, tier } => {
+                    let ov_opt: Option<ChampOverview> = try {
+                        .Some(fetch_champion_overview(patch, champ_id, role, tier)?)
+                    } catch { _ => .None }
+                    match ov_opt {
+                        .Some(ov) => send_event(res_sink, WorkerEvent.OverviewReady { gen: gen, overview: ov }),
+                        .None => send_event(res_sink, WorkerEvent.OverviewFailed { gen: gen }),
+                    }
+                },
+                ApiReq.FetchMatchup { gen, champ_id, role, enemy_id, tier } => {
+                    let m_opt: Option<MatchupAnalytics> = try {
+                        .Some(fetch_matchup_analytics(champ_id, role, enemy_id, tier)?)
+                    } catch { _ => .None }
+                    if m_opt is .Some(m) {
+                        send_event(res_sink, WorkerEvent.MatchupReady { gen: gen, matchup: m })
+                    }
+                },
+                ApiReq.FetchTierList { gen, tier } => {
+                    let tl_opt: Option<Vec<TierListRow>> = try { .Some(fetch_tier_list(tier)?) } catch { _ => .None }
+                    match tl_opt {
+                        .Some(rows) => send_event(res_sink, WorkerEvent.TierListReady { gen: gen, rows: rows }),
+                        .None => send_event(res_sink, WorkerEvent.TierListFailed { gen: gen }),
+                    }
+                },
+                ApiReq.PollLcuAndLive { cached_creds, want_live, allow_powershell } => {
+                    let creds_opt: Option<LcuCredentials> = .None
+                    let phase = "Offline"
+                    if cached_creds is .Some(c) {
+                        let p = fetch_gameflow_phase(c.clone())
+                        if p != "Offline" {
+                            creds_opt = .Some(c)
+                            phase = p
+                        }
+                    }
+                    if creds_opt.is_none() {
+                        creds_opt = discover_lcu_mode(.None, allow_powershell)
+                        if creds_opt is .Some(c) {
+                            phase = fetch_gameflow_phase(c)
+                        }
+                    }
+                    let summoner_name = ""
+                    let champ_select: Option<ChampSelectState> = .None
+                    if creds_opt is .Some(c) {
+                        if fetch_summoner_name(c.clone()) is .Some(nm) {
+                            summoner_name = nm
+                        }
+                        if phase == "ChampSelect" {
+                            champ_select = fetch_champ_select(c)
+                        }
+                    }
+                    let live_game: Option<LiveGameState> = .None
+                    if want_live || phase == "InProgress" {
+                        live_game = fetch_live_game()
+                    }
+                    send_event(
+                        res_sink,
+                        WorkerEvent.LcuAndLiveReady {
+                            creds: creds_opt,
+                            summoner_name: summoner_name,
+                            phase: phase,
+                            champ_select: champ_select,
+                            live_game: live_game,
+                        },
+                    )
+                },
+                ApiReq.FetchLiveScouting { creds } => {
+                    let (game_id, players) = fetch_live_scouting(creds)
+                    send_event(
+                        res_sink,
+                        WorkerEvent.LiveScoutingReady {
+                            game_id: game_id,
+                            players: players,
+                        },
+                    )
+                },
+                ApiReq.ExportRunes { creds_hint, page_name, build, export_key, force, last_exported_key } => {
+                    if !force && (export_key.is_empty() || export_key == last_exported_key) {
+                        continue
+                    }
+                    let creds_opt: Option<LcuCredentials> = match creds_hint {
+                        .Some(c) => .Some(c),
+                        .None => discover_lcu_mode(.None, true),
+                    }
+                    let .Some(creds) = creds_opt else {
+                        send_event(
+                            res_sink,
+                            WorkerEvent.RuneExportDone {
+                                ok: false,
+                                message: "League Client offline. Start it to import runes.",
+                                export_key: "",
+                            },
+                        )
+                        continue
+                    }
+                    let res = export_rune_page(creds, page_name, build)
+                    send_event(
+                        res_sink,
+                        WorkerEvent.RuneExportDone {
+                            ok: res.ok,
+                            message: res.message,
+                            export_key: if res.ok { export_key } else { "" },
+                        },
+                    )
+                },
+                ApiReq.ExportSpells { creds_hint, spell1_id, spell2_id, export_key, force, last_exported_key } => {
+                    if !force && (export_key.is_empty() || export_key == last_exported_key) {
+                        continue
+                    }
+                    let creds_opt: Option<LcuCredentials> = match creds_hint {
+                        .Some(c) => .Some(c),
+                        .None => discover_lcu_mode(.None, true),
+                    }
+                    let .Some(creds) = creds_opt else {
+                        send_event(
+                            res_sink,
+                            WorkerEvent.SpellExportDone {
+                                ok: false,
+                                message: "League Client offline. Start it to apply spells.",
+                                export_key: "",
+                            },
+                        )
+                        continue
+                    }
+                    let res = export_summoner_spells(creds, spell1_id, spell2_id)
+                    send_event(
+                        res_sink,
+                        WorkerEvent.SpellExportDone {
+                            ok: res.ok,
+                            message: res.message,
+                            export_key: if res.ok { export_key } else { "" },
+                        },
+                    )
+                },
+                ApiReq.CheckUpdate => {
+                    match check_for_update(.None) {
+                        UpdateCheckOutcome.Available { manifest } => {
+                            send_event(
+                                res_sink,
+                                WorkerEvent.UpdateChecked {
+                                    outcome_status: "Update ${manifest.version} ready",
+                                    available: .Some(manifest),
+                                },
+                            )
+                        },
+                        UpdateCheckOutcome.UpToDate { current } => {
+                            send_event(
+                                res_sink,
+                                WorkerEvent.UpdateChecked {
+                                    outcome_status: "Up to date (v$current)",
+                                    available: .None,
+                                },
+                            )
+                        },
+                        UpdateCheckOutcome.NotConfigured => {
+                            send_event(
+                                res_sink,
+                                WorkerEvent.UpdateChecked {
+                                    outcome_status: "",
+                                    available: .None,
+                                },
+                            )
+                        },
+                        UpdateCheckOutcome.Error { message } => {
+                            send_event(
+                                res_sink,
+                                WorkerEvent.UpdateChecked {
+                                    outcome_status: message,
+                                    available: .None,
+                                },
+                            )
+                        },
+                    }
+                },
+                ApiReq.ApplyUpdate => {
+                    let res = perform_self_update(.None)
+                    send_event(
+                        res_sink,
+                        WorkerEvent.UpdateApplied {
+                            ok: res.ok,
+                            updated: res.updated,
+                            message: res.message,
+                        },
+                    )
+                },
+                ApiReq.DetectScreenBounds => {
+                    let bounds = detect_primary_screen_bounds()
+                    send_event(res_sink, WorkerEvent.ScreenBoundsReady(bounds))
+                },
+                ApiReq.FetchAltRoleExotic { gen, patch, champ_id, main_role, tier, catalog } => {
+                    let build = fetch_alt_role_exotic_build(patch, champ_id, main_role, tier, catalog)
+                    send_event(res_sink, WorkerEvent.AltRoleExoticReady { gen: gen, build: build })
+                },
+                ApiReq.GenerateAiBuild { gen, config, req, catalog } => {
+                    let rec = request_ai_build(config, req, catalog)
+                    send_event(res_sink, WorkerEvent.AiBuildReady { gen: gen, rec: rec })
+                },
+            }
+        }
+    }
+
+pub fn run_img_worker(
+    req_ch: std.sync.Channel<ImgReq>,
+    res_sink: std.sync.Sink<WorkerEvent>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    loop {
+        let req = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => { break },
+        }
+        match move req {
+            ImgReq.LoadLocalAssets => {
+                if load_local_asset_image("lolalolxd-icon.png", 96, 96) is .Some(img) {
+                    send_event(res_sink, WorkerEvent.ImageReady { tex_key: "local:crest", img: img })
+                }
+                if load_local_asset_image("rift-standby-atmosphere.png", 1080, 608) is .Some(img) {
+                    send_event(res_sink, WorkerEvent.ImageReady { tex_key: "local:rift", img: img })
+                }
+            },
+            ImgReq.FetchImage { tex_key, patch, file_name, url, max_w, max_h } => {
+                if fetch_cached_image(patch, file_name, url, max_w, max_h) is .Some(img) {
+                    send_event(res_sink, WorkerEvent.ImageReady { tex_key: tex_key, img: img })
+                } else {
+                    send_event(res_sink, WorkerEvent.ImageFailed { tex_key: tex_key })
+                }
+            },
+        }
+    }
+}

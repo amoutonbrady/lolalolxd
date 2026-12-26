@@ -1,0 +1,792 @@
+namespace lolalolxd
+
+// Native Blood automatic updater for lolalolxd on Windows.
+// Enforces HTTPS for all remote update feeds, verifies SHA-256 checksums via
+// std.crypto.sha256, checks the PE MZ header, and performs atomic .old rename
+// replacement with rollback safety.
+
+pub const APP_VERSION: str = "0.5.1"
+pub const APP_NAME: str = "lolalolxd"
+pub const APP_ID: str = "lolalolxd"
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+pub struct UpdateManifest {
+    pub version: str = "",
+    pub url: str = "",
+    pub sha256: str = "",
+    pub notes: str = "",
+}
+
+pub struct UpdateConfig {
+    pub feed_url: str = "",
+    pub auto_check: bool = true,
+}
+
+pub enum UpdateCheckOutcome {
+    UpToDate { current: str },
+    Available { manifest: UpdateManifest },
+    NotConfigured,
+    Error { message: str },
+}
+
+pub struct UpdateApplyResult {
+    pub ok: bool,
+    pub updated: bool,
+    pub new_version: str = "",
+    pub message: str,
+}
+
+// --- SemVer parsing & comparison ---
+
+fn strip_semver_suffix(raw: str) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || b == 43u8 {
+            end = i
+            break
+        }
+    }
+    if end == raw.len() {
+        raw.clone()
+    } else {
+        raw[0..end].clone()
+    }
+}
+
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let no_v = if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let clean = strip_semver_suffix(no_v)
+    let parts = clean.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let maj: u64 = try { std.num.parse_u64(parts[0])? } catch {
+        Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    let min: u64 = try { std.num.parse_u64(parts[1])? } catch {
+        Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    let pat: u64 = try { std.num.parse_u64(parts[2])? } catch {
+        Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    .Some(SemVer { major: maj, minor: min, patch: pat })
+}
+
+pub fn is_newer_version(remote: str, local: str) -> bool {
+    let .Some(r) = parse_semver(remote) else { return false }
+    let .Some(l) = parse_semver(local) else { return false }
+    if r.major != l.major {
+        r.major > l.major
+    } else if r.minor != l.minor {
+        r.minor > l.minor
+    } else {
+        r.patch > l.patch
+    }
+}
+
+// --- URL safety ---
+
+pub fn is_allowed_update_url(url: str) -> bool {
+    let u = url.trim()
+    if u.starts_with("https://") {
+        return u.len() > 8
+    }
+    if u.starts_with("http://127.0.0.1:") || u.starts_with("http://127.0.0.1/") {
+        return true
+    }
+    if u.starts_with("http://localhost:") || u.starts_with("http://localhost/") {
+        return true
+    }
+    false
+}
+
+// --- Config persistence ---
+
+pub fn update_config_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? "."
+    std.path.join(std.path.join(base, "lolalolxd"), "update.json")
+}
+
+fn escape_json_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else {
+            let ch = std.text.from_utf8([b]) ?? ""
+            out.push(ch)
+        }
+    }
+    out
+}
+
+pub fn load_update_config() -> UpdateConfig needs { std.sys.Fs, std.sys.Env } {
+    let path = update_config_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return UpdateConfig {}
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return UpdateConfig {} },
+        Malformed { .. } => { return UpdateConfig {} },
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let feed_url = try { cur.str_or("feed_url", "")? } catch {
+        std.json.Bad { .. } => "",
+    }
+    let auto_check = try { cur.bool_or("auto_check", true)? } catch {
+        std.json.Bad { .. } => true,
+    }
+    UpdateConfig {
+        feed_url: feed_url,
+        auto_check: auto_check,
+    }
+}
+
+pub fn save_update_config(cfg: UpdateConfig) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = update_config_path()
+    let dir = try { std.path.parent(path)? } catch {
+        NotFound { .. } => ".",
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let auto_str = if cfg.auto_check { "true" } else { "false" }
+    let escaped = escape_json_str(cfg.feed_url.trim())
+    let body = "{\"feed_url\":\"$escaped\",\"auto_check\":$auto_str}\n"
+    std.sys.write_text(path, body)?
+}
+
+pub fn resolve_update_feed_url(cli_override: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if cli_override is .Some(u) {
+        let t = u.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var("BLOOD_LOL_UPDATE_URL") is .Some(env_u) {
+        let t = env_u.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    let cfg = load_update_config()
+    let t = cfg.feed_url.trim()
+    if !t.is_empty() {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+// --- Feed & checksum parsing ---
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    try { out.to_str()? } catch {
+        Malformed { .. } => "",
+    }
+}
+
+pub fn verify_sha256(data: [u8], expected_hex: str) -> bool {
+    let exp = std.text.lower(expected_hex.trim())
+    if exp.len() != 64 {
+        return false
+    }
+    let actual = sha256_hex(data)
+    actual == exp
+}
+
+pub fn is_valid_pe_binary(data: [u8]) -> bool {
+    data.len() >= 64 && data[0] == 0x4Du8 && data[1] == 0x5Au8
+}
+
+pub fn parse_sha256sums(text: str, filename: str) -> Option<str> {
+    let target = std.text.lower(filename.trim())
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.len() < 66 {
+            continue
+        }
+        let hash = std.text.lower(t[0..64].clone())
+        let rest = t[64..t.len()].clone().trim()
+        if rest.starts_with("*") {
+            rest = rest[1..rest.len()].clone().trim()
+        }
+        let rest_low = std.text.lower(rest)
+        if rest_low == target || rest_low.ends_with("/$target") || rest_low.ends_with("\\$target") {
+            return .Some(hash)
+        }
+    }
+    .None
+}
+
+fn truncate_notes(raw: str, max_len: u64) -> str {
+    let t = raw.trim().replace("\r", " ").replace("\n", " ")
+    if t.len() <= max_len {
+        return t
+    }
+    let cut = t.floor_char_boundary(max_len)
+    "${t[0..cut].clone()}..."
+}
+
+fn extract_filename_from_url(url: str) -> str {
+    let end = url.len()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    let clean = url[0..end].clone()
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..clean.len() {
+        if clean.byte(i) == 47u8 {
+            last_slash = i + 1
+            found = true
+        }
+    }
+    if found && last_slash < clean.len() {
+        clean[last_slash..clean.len()].clone()
+    } else {
+        clean
+    }
+}
+
+fn strip_sha256_prefix(s: str) -> str {
+    let low = std.text.lower(s.trim())
+    if low.starts_with("sha256:") && low.len() >= 71 {
+        low[7..low.len()].clone()
+    } else if low.len() == 64 {
+        low
+    } else {
+        ""
+    }
+}
+
+pub fn parse_github_sums_url(json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let assets_opt = try { root.get_field("assets")? } catch { std.json.Bad { .. } => .None }
+    let .Some(assets) = assets_opt else { return .None }
+    let ak = try { assets.kind()? } catch { std.json.Bad { .. } => { return .None } }
+    if ak != std.json.Kind.Array {
+        return .None
+    }
+    let cur = assets
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let name = try { item.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+        let dl = try { item.str_or("browser_download_url", "")? } catch { std.json.Bad { .. } => "" }
+        if std.text.lower(name) == "sha256sums.txt" && !dl.is_empty() {
+            return .Some(dl)
+        }
+        continue
+    }
+    .None
+}
+
+pub fn parse_update_manifest(json: str) -> Option<UpdateManifest> {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = try { root.kind()? } catch { std.json.Bad { .. } => { return .None } }
+    if rk != std.json.Kind.Object {
+        return .None
+    }
+
+    // 1. Direct manifest JSON: { "version": "...", "url": "...", "sha256": "...", "notes": "..." }
+    let direct_ver = try { root.str_or("version", "")? } catch { std.json.Bad { .. } => "" }
+    let direct_url = try { root.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+    if !direct_ver.is_empty() && !direct_url.is_empty() {
+        let sha = try { root.str_or("sha256", "")? } catch { std.json.Bad { .. } => "" }
+        let notes = try { root.str_or("notes", "")? } catch { std.json.Bad { .. } => "" }
+        return .Some(UpdateManifest {
+            version: direct_ver,
+            url: direct_url,
+            sha256: strip_sha256_prefix(sha),
+            notes: truncate_notes(notes, 140),
+        })
+    }
+
+    // 2. GitHub Releases API JSON: { "tag_name": "v0.2.0", "body": "...", "assets": [...] }
+    let tag = try { root.str_or("tag_name", "")? } catch { std.json.Bad { .. } => "" }
+    if tag.is_empty() {
+        return .None
+    }
+    let body = try { root.str_or("body", "")? } catch { std.json.Bad { .. } => "" }
+    let assets_opt = try { root.get_field("assets")? } catch { std.json.Bad { .. } => .None }
+    let .Some(assets) = assets_opt else { return .None }
+    let ak = try { assets.kind()? } catch { std.json.Bad { .. } => { return .None } }
+    if ak != std.json.Kind.Array {
+        return .None
+    }
+
+    let best_url = ""
+    let best_sha = ""
+    let best_prio: u64 = 0
+
+    let cur = assets
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let name = try { item.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+        let dl = try { item.str_or("browser_download_url", "")? } catch { std.json.Bad { .. } => "" }
+        let digest = try { item.str_or("digest", "")? } catch { std.json.Bad { .. } => "" }
+        let low_name = std.text.lower(name)
+        if dl.is_empty() || !low_name.ends_with(".exe") {
+            continue
+        }
+        let prio: u64 = if low_name == "lolalolxd.exe" {
+            3
+        } else if low_name == "lolalolxd-cli.exe" || low_name == "lolalolxd-cli.exe" {
+            2
+        } else {
+            1
+        }
+        if prio > best_prio {
+            best_prio = prio
+            best_url = dl
+            best_sha = strip_sha256_prefix(digest)
+        }
+        continue
+    }
+
+    if best_url.is_empty() {
+        return .None
+    }
+    .Some(UpdateManifest {
+        version: tag,
+        url: best_url,
+        sha256: best_sha,
+        notes: truncate_notes(body, 140),
+    })
+}
+
+// --- Update check & self-replacement ---
+
+pub fn check_for_update(
+    cli_override: Option<str>,
+) -> UpdateCheckOutcome needs { HttpTransport, std.sys.Fs, std.sys.Env } {
+    let .Some(url) = resolve_update_feed_url(cli_override) else {
+        return UpdateCheckOutcome.NotConfigured
+    }
+    if !is_allowed_update_url(url) {
+        return UpdateCheckOutcome.Error {
+            message: "Refusing insecure update feed URL (HTTPS required): $url",
+        }
+    }
+
+    let req = HttpRequest {
+        method: HttpMethod.Get,
+        url: url.clone(),
+        headers: [
+            ("Accept", "application/json"),
+            ("User-Agent", "$APP_ID/$APP_VERSION"),
+        ],
+        timeout_secs: 15,
+        insecure_local: false,
+    }
+    let resp = try { HttpTransport.send(req)? } catch {
+        HttpError { message, .. } => {
+            return UpdateCheckOutcome.Error { message: "Update check failed: $message" }
+        },
+    }
+    if !resp.is_ok() {
+        return UpdateCheckOutcome.Error {
+            message: "Update feed returned HTTP ${resp.status}",
+        }
+    }
+
+    let .Some(manifest) = parse_update_manifest(resp.body) else {
+        return UpdateCheckOutcome.Error {
+            message: "Update feed did not contain a valid manifest or release asset.",
+        }
+    }
+
+    if !is_newer_version(manifest.version, APP_VERSION) {
+        return UpdateCheckOutcome.UpToDate { current: APP_VERSION }
+    }
+
+    if manifest.sha256.is_empty() {
+        if parse_github_sums_url(resp.body) is .Some(sums_url) {
+            if is_allowed_update_url(sums_url) {
+                let sreq = HttpRequest {
+                    method: HttpMethod.Get,
+                    url: sums_url,
+                    headers: [("User-Agent", "$APP_ID/$APP_VERSION")],
+                    timeout_secs: 15,
+                    insecure_local: false,
+                }
+                let sresp_opt: Option<HttpResponse> = try { .Some(HttpTransport.send(sreq)?) } catch {
+                    HttpError { .. } => .None,
+                }
+                if sresp_opt is .Some(sr) && sr.is_ok() {
+                    let fname = extract_filename_from_url(manifest.url)
+                    if parse_sha256sums(sr.body, fname) is .Some(h) {
+                        manifest.sha256 = h
+                    }
+                }
+            }
+        }
+    }
+
+    UpdateCheckOutcome.Available { manifest: manifest }
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        let _ = try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
+
+pub fn cleanup_old_binary() needs { std.sys.Fs, std.sys.Process } {
+    let self_exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    remove_file_quiet("$self_exe.old")
+    let dir = try { std.path.parent(self_exe)? } catch { NotFound { .. } => "" }
+    if !dir.is_empty() {
+        remove_file_quiet(std.path.join(dir, "lolalolxd.exe.old"))
+        remove_file_quiet(std.path.join(dir, "lolalolxd-cli.exe.old"))
+    }
+}
+
+pub fn apply_staged_binary(
+    target_exe: str,
+    staged_exe: str,
+    expected_sha256: str,
+    new_version: str,
+) -> UpdateApplyResult needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(staged_exe)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return UpdateApplyResult {
+                ok: false,
+                updated: false,
+                message: "Failed to read staged update ($kind)",
+            }
+        },
+    }
+    if !is_valid_pe_binary(data.view_of()) {
+        remove_file_quiet(staged_exe)
+        return UpdateApplyResult {
+            ok: false,
+            updated: false,
+            message: "Downloaded file is not a valid Windows executable (missing MZ header).",
+        }
+    }
+    if !expected_sha256.trim().is_empty() && !verify_sha256(data.view_of(), expected_sha256) {
+        remove_file_quiet(staged_exe)
+        return UpdateApplyResult {
+            ok: false,
+            updated: false,
+            message: "SHA-256 checksum verification failed; update aborted.",
+        }
+    }
+
+    let old_exe = "$target_exe.old"
+    remove_file_quiet(old_exe)
+
+    let target_exists = try { std.sys.Fs.exists(target_exe)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if target_exists {
+        let moved_old = try {
+            std.sys.Fs.rename(target_exe, old_exe)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                remove_file_quiet(staged_exe)
+                return UpdateApplyResult {
+                    ok: false,
+                    updated: false,
+                    message: "Failed to move current executable aside ($kind)",
+                }
+            },
+        }
+        let _ = moved_old
+    }
+
+    let swapped = try {
+        std.sys.Fs.rename(staged_exe, target_exe)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // Roll back previous executable
+            if target_exists {
+                let _ = try { std.sys.Fs.rename(old_exe, target_exe)? } catch {
+                    std.sys.IoError { .. } => (),
+                }
+            }
+            return UpdateApplyResult {
+                ok: false,
+                updated: false,
+                message: "Failed to install new executable ($kind, rolled back)",
+            }
+        },
+    }
+    let _ = swapped
+
+    UpdateApplyResult {
+        ok: true,
+        updated: true,
+        new_version: new_version.clone(),
+        message: "Updated to $new_version",
+    }
+}
+
+fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+}
+
+fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1].to_u64() << 8)
+}
+
+pub fn patch_pe_subsystem(mut data: Vec<u8>, subsystem: u8) -> bool {
+    if !is_valid_pe_binary(data.view_of()) {
+        return false
+    }
+    let pe_off = read_u32_le(data.view_of(), 0x3C)
+    if pe_off + 24 + 70 > data.len() {
+        return false
+    }
+    // Check "PE\0\0"
+    if data[pe_off] != 0x50u8 || data[pe_off + 1] != 0x45u8 || data[pe_off + 2] != 0u8 || data[pe_off + 3] != 0u8 {
+        return false
+    }
+    // Check PE32+ magic 0x020B
+    let magic = read_u16_le(data.view_of(), pe_off + 24)
+    if magic != 0x020B {
+        return false
+    }
+    let sub_off = pe_off + 24 + 68
+    let sl = data.items.slice_mut(sub_off, sub_off + 2)
+    sl[0] = subsystem
+    sl[1] = 0u8
+    true
+}
+
+pub fn sync_sibling_binary(updated_exe: str) needs { std.sys.Fs } {
+    let dir = try { std.path.parent(updated_exe)? } catch {
+        NotFound { .. } => { return },
+    }
+    let low = std.text.lower(updated_exe)
+    let is_gui = low.ends_with("lolalolxd.exe")
+    let is_cli = low.ends_with("lolalolxd-cli.exe")
+    if !is_gui && !is_cli {
+        return
+    }
+    let sibling_name = if is_gui { "lolalolxd-cli.exe" } else { "lolalolxd.exe" }
+    let target_sub: u8 = if is_gui { 3u8 } else { 2u8 }
+    let sibling_path = std.path.join(dir, sibling_name)
+    let exists = try { std.sys.Fs.exists(sibling_path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return
+    }
+    let data = try { std.sys.Fs.read(updated_exe)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    if !patch_pe_subsystem(mut data, target_sub) {
+        return
+    }
+    let staged = "$sibling_path.new"
+    let wrote = try {
+        std.sys.Fs.write(staged, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        let _ = apply_staged_binary(sibling_path, staged, "", "")
+    }
+}
+
+pub fn download_file_verified(url: str, dest_path: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["-fsSL", "--max-time", "60"]
+    if url.starts_with("https://") {
+        args.push("--proto")
+        args.push("=https")
+    }
+    args.push("-o")
+    args.push(dest_path.clone())
+    args.push(url.clone())
+    let cmd = std.sys.Command {
+        program: "C:\\Windows\\System32\\curl.exe",
+        args: args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 65000000000u64,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    res.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+pub fn update_installed_registry_version(version: str) needs { std.sys.Process } {
+    let clean = if version.starts_with("v") || version.starts_with("V") {
+        version[1..version.len()].clone()
+    } else {
+        version
+    }
+    let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\$APP_ID"
+    let q = std.sys.Command {
+        program: "C:\\Windows\\System32\\reg.exe",
+        args: ["query", key.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 5000000000u64,
+    }
+    let qres = try { std.sys.Process.run_status(q)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    if !(qres.status is std.sys.Exit.Code { code: 0u8 }) {
+        return
+    }
+    let a = std.sys.Command {
+        program: "C:\\Windows\\System32\\reg.exe",
+        args: ["add", key, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", clean, "/f"],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 5000000000u64,
+    }
+    let _ = try { std.sys.Process.run_status(a)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+}
+
+pub fn perform_self_update(
+    cli_override: Option<str>,
+) -> UpdateApplyResult needs { HttpTransport, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let outcome = check_for_update(cli_override)
+    match outcome {
+        UpdateCheckOutcome.NotConfigured => UpdateApplyResult {
+            ok: true,
+            updated: false,
+            message: "No update feed configured. Set one with --set-update-url <HTTPS_URL>.",
+        },
+        UpdateCheckOutcome.UpToDate { current } => UpdateApplyResult {
+            ok: true,
+            updated: false,
+            message: "$APP_NAME is up to date (v$current).",
+        },
+        UpdateCheckOutcome.Error { message } => UpdateApplyResult {
+            ok: false,
+            updated: false,
+            message: message,
+        },
+        UpdateCheckOutcome.Available { manifest } => {
+            if !is_allowed_update_url(manifest.url) {
+                return UpdateApplyResult {
+                    ok: false,
+                    updated: false,
+                    message: "Refusing insecure download URL (HTTPS required): ${manifest.url}",
+                }
+            }
+            let self_exe = try { std.sys.Process.self_path()? } catch {
+                std.sys.IoError { kind, .. } => {
+                    return UpdateApplyResult {
+                        ok: false,
+                        updated: false,
+                        message: "Cannot determine executable path ($kind)",
+                    }
+                },
+            }
+            let staged = "$self_exe.new"
+            remove_file_quiet(staged)
+            if !download_file_verified(manifest.url, staged) {
+                remove_file_quiet(staged)
+                return UpdateApplyResult {
+                    ok: false,
+                    updated: false,
+                    message: "Failed to download update from ${manifest.url}",
+                }
+            }
+            let res = apply_staged_binary(self_exe, staged, manifest.sha256, manifest.version)
+            if res.ok && res.updated {
+                sync_sibling_binary(self_exe)
+                update_installed_registry_version(manifest.version)
+            }
+            res
+        },
+    }
+}
+
+pub fn relaunch_self() needs { std.sys.Process } {
+    let self_exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    let cmd = std.sys.Command {
+        program: "C:\\Windows\\System32\\cmd.exe",
+        args: [],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 5000000000u64,
+        raw_win_args: .Some("/d /s /c start \"\" \"$self_exe\""),
+    }
+    let _ = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+}

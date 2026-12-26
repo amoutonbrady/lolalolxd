@@ -1,0 +1,89 @@
+namespace lolalolxd
+
+// Unit tests for the pure-Blood PNG decoder.
+
+fn png_push_u32_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn png_push_chunk(mut out: Vec<u8>, t0: u8, t1: u8, t2: u8, t3: u8, body: [u8]) {
+    png_push_u32_be(mut out, body.len())
+    out.push(t0)
+    out.push(t1)
+    out.push(t2)
+    out.push(t3)
+    for b in body {
+        out.push(b)
+    }
+    // Dummy CRC (decoder ignores CRC for local/verified assets)
+    png_push_u32_be(mut out, 0)
+}
+
+fn make_test_png(w: u64, h: u64, color_type: u8, scanlines: [u8], palette: [u8], trns: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = []
+    png_push_u32_be(mut ihdr, w)
+    png_push_u32_be(mut ihdr, h)
+    ihdr.push(8u8)
+    ihdr.push(color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    png_push_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())
+
+    if !palette.is_empty() {
+        png_push_chunk(mut out, 80u8, 76u8, 84u8, 69u8, palette)
+    }
+    if !trns.is_empty() {
+        png_push_chunk(mut out, 116u8, 82u8, 78u8, 83u8, trns)
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(scanlines)
+    png_push_chunk(mut out, 73u8, 68u8, 65u8, 84u8, compressed.view_of())
+    png_push_chunk(mut out, 73u8, 69u8, 78u8, 68u8, [])
+    out
+}
+
+test "decode_png decodes 2x1 RGBA with Sub filter" {
+    // Row filter 1 (Sub): pixel 0 = (10,20,30,255), pixel 1 raw delta = (5,0,10,0) -> (15,20,40,255)
+    let raw: Vec<u8> = [1u8, 10u8, 20u8, 30u8, 255u8, 5u8, 0u8, 10u8, 0u8]
+    let png = make_test_png(2, 1, 6u8, raw.view_of(), [], [])
+    let img = decode_png(png.view_of())
+    assert img is .Some(d) && d.width == 2 && d.height == 1 && d.rgba.len() == 8
+    if img is .Some(d) {
+        assert d.rgba[0] == 10u8 && d.rgba[1] == 20u8 && d.rgba[2] == 30u8 && d.rgba[3] == 255u8
+        assert d.rgba[4] == 15u8 && d.rgba[5] == 20u8 && d.rgba[6] == 40u8 && d.rgba[7] == 255u8
+    }
+}
+
+test "decode_png decodes 1x2 RGB with Up filter" {
+    let raw: Vec<u8> = [0u8, 100u8, 50u8, 25u8, 2u8, 20u8, 10u8, 5u8]
+    let png = make_test_png(1, 2, 2u8, raw.view_of(), [], [])
+    let img = decode_png(png.view_of())
+    assert img is .Some(d) && d.width == 1 && d.height == 2 && d.rgba.len() == 8
+    if img is .Some(d) {
+        assert d.rgba[0] == 100u8 && d.rgba[3] == 255u8
+        assert d.rgba[4] == 120u8 && d.rgba[5] == 60u8 && d.rgba[6] == 30u8 && d.rgba[7] == 255u8
+    }
+}
+
+test "decode_png decodes indexed palette PNG with tRNS" {
+    let pal: Vec<u8> = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+    let trns: Vec<u8> = [128u8]
+    let raw: Vec<u8> = [0u8, 0u8, 1u8]
+    let png = make_test_png(2, 1, 3u8, raw.view_of(), pal.view_of(), trns.view_of())
+    let img = decode_png(png.view_of())
+    assert img is .Some(d) && d.width == 2 && d.height == 1
+    if img is .Some(d) {
+        assert d.rgba[0] == 255u8 && d.rgba[1] == 0u8 && d.rgba[3] == 128u8
+        assert d.rgba[4] == 0u8 && d.rgba[5] == 255u8 && d.rgba[7] == 255u8
+    }
+}
+
+test "decode_png rejects invalid bytes" {
+    let bad = std.bytes.of_str("not a png")
+    assert decode_png(bad.view_of()).is_none()
+}

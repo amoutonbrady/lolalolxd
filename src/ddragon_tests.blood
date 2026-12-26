@@ -1,0 +1,409 @@
+namespace lolalolxd
+
+// Unit tests for Riot Data Dragon client and disk cache.
+
+fn sample_champions_json() -> str {
+    """
+    {"type":"champion","format":"standAloneComplex","version":"16.24.1","data":{
+        "Yasuo":{"id":"Yasuo","key":"157","name":"Yasuo","title":"the Unforgiven"},
+        "Ahri":{"id":"Ahri","key":"103","name":"Ahri","title":"the Nine-Tailed Fox"},
+        "LeeSin":{"id":"LeeSin","key":"64","name":"Lee Sin","title":"the Blind Monk"},
+        "MonkeyKing":{"id":"MonkeyKing","key":"62","name":"Wukong","title":"the Monkey King"}
+    }}
+    """
+}
+
+fn sample_runes_json() -> str {
+    """
+    [
+        {
+            "id": 8000,
+            "key": "Precision",
+            "name": "Precision",
+            "slots": [
+                {"runes": [
+                    {"id": 8005, "key": "PressTheAttack", "name": "Press the Attack"},
+                    {"id": 8010, "key": "Conqueror", "name": "Conqueror"}
+                ]},
+                {"runes": [
+                    {"id": 9111, "key": "Triumph", "name": "Triumph"}
+                ]}
+            ]
+        },
+        {
+            "id": 8100,
+            "key": "Domination",
+            "name": "Domination",
+            "slots": [
+                {"runes": [
+                    {"id": 8112, "key": "Electrocute", "name": "Electrocute"}
+                ]}
+            ]
+        }
+    ]
+    """
+}
+
+test "parse_latest_patch extracts first element" {
+    let v = parse_latest_patch("[\"16.24.1\", \"16.23.1\", \"16.22.1\"]")?
+    assert v == "16.24.1"
+
+    let bad = try parse_latest_patch("[]")
+    assert bad.is_err()
+}
+
+test "parse_champions_json parses and sorts alphabetically by name" {
+    let champs = parse_champions_json(sample_champions_json())?
+    assert champs.len() == 4
+    assert champs[0].name == "Ahri"
+    assert champs[0].id == 103
+    assert champs[0].key == "Ahri"
+    assert champs[1].name == "Lee Sin"
+    assert champs[1].id == 64
+    assert champs[1].key == "LeeSin"
+    assert champs[2].name == "Wukong"
+    assert champs[2].id == 62
+    assert champs[2].key == "MonkeyKing"
+    assert champs[3].name == "Yasuo"
+    assert champs[3].id == 157
+}
+
+test "parse_runes_json parses trees and slots" {
+    let trees = parse_runes_json(sample_runes_json())?
+    assert trees.len() == 2
+    assert trees[0].id == 8000
+    assert trees[0].name == "Precision"
+    assert trees[0].slots.len() == 2
+    assert trees[0].slots[0].len() == 2
+    assert trees[0].slots[0][1].id == 8010
+    assert trees[0].slots[0][1].name == "Conqueror"
+    assert trees[0].slots[0][1].tree_id == 8000
+    assert trees[0].slots[0][1].slot == 0
+    assert trees[0].slots[1][0].id == 9111
+    assert trees[0].slots[1][0].slot == 1
+    assert trees[1].id == 8100
+    assert trees[1].slots[0][0].name == "Electrocute"
+}
+
+test "champ_name and search_champions lookups" {
+    let champs = parse_champions_json(sample_champions_json())?
+    let cat = StaticCatalog { version: "16.24.1", champions: champs }
+
+    assert champ_name(cat, 103) == "Ahri"
+    assert champ_name(cat, 99999) == "Champ #99999"
+
+    let by_name = search_champions(cat, "lee")
+    assert by_name.len() == 1
+    assert by_name[0].id == 64
+
+    let by_key = search_champions(cat, "MONKEY")
+    assert by_key.len() == 1
+    assert by_key[0].name == "Wukong"
+
+    let all = search_champions(cat, "  ")
+    assert all.len() == 4
+}
+
+test "rune_name, style_name, and summoner_spell_name lookups" {
+    let trees = parse_runes_json(sample_runes_json())?
+    let cat = StaticCatalog { version: "16.24.1", rune_trees: trees }
+
+    // Runes from catalog
+    assert rune_name(cat, 8010) == "Conqueror"
+    assert rune_name(cat, 8112) == "Electrocute"
+
+    // Built-in stat shards
+    assert rune_name(cat, 5008) == "Adaptive Force"
+    assert rune_name(cat, 5005) == "Attack Speed"
+    assert rune_name(cat, 5007) == "Ability Haste"
+    assert rune_name(cat, 5010) == "Move Speed"
+    assert rune_name(cat, 5001) == "Health Scaling"
+    assert rune_name(cat, 5011) == "Health"
+    assert rune_name(cat, 5013) == "Tenacity & Slow Resist"
+    assert rune_name(cat, 99999) == "Rune #99999"
+
+    // Styles from catalog + fallbacks
+    assert style_name(cat, 8000) == "Precision"
+    assert style_name(cat, 8100) == "Domination"
+    assert style_name(cat, 8200) == "Sorcery"
+    assert style_name(cat, 8300) == "Inspiration"
+    assert style_name(cat, 8400) == "Resolve"
+    assert style_name(cat, 9999) == "Style #9999"
+
+    // Summoner spells
+    assert summoner_spell_name(1) == "Cleanse"
+    assert summoner_spell_name(3) == "Exhaust"
+    assert summoner_spell_name(4) == "Flash"
+    assert summoner_spell_name(6) == "Ghost"
+    assert summoner_spell_name(7) == "Heal"
+    assert summoner_spell_name(11) == "Smite"
+    assert summoner_spell_name(12) == "Teleport"
+    assert summoner_spell_name(14) == "Ignite"
+    assert summoner_spell_name(21) == "Barrier"
+    assert summoner_spell_name(32) == "Mark"
+    assert summoner_spell_name(999) == "Spell #999"
+}
+
+test "fetch_latest_patch caches and falls back on network error" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("versions.json", 200, "[\"16.24.1\",\"16.23.1\"]"),
+    ]
+    let fail_routes: Vec<MockRoute> = [
+        MockRoute.fail_with("versions.json", HttpError {
+            kind: HttpErrorKind.Network,
+            message: "offline",
+        }),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs() } {
+        // First fetch succeeds and populates latest_patch.txt in MemFs
+        let p1 = provide { MockTransport(routes) } { fetch_latest_patch()? }
+        assert p1 == "16.24.1"
+
+        // Subsequent failure falls back to cached latest_patch.txt
+        let p2 = provide { MockTransport(fail_routes) } { fetch_latest_patch()? }
+        assert p2 == "16.24.1"
+    }
+}
+
+test "load_catalog fetches once and serves subsequent call from cache" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/cdn/16.24.1/data/en_US/champion.json", 200, sample_champions_json()),
+        MockRoute.get("/cdn/16.24.1/data/en_US/runesReforged.json", 200, sample_runes_json()),
+    ]
+    let fail_routes: Vec<MockRoute> = [
+        MockRoute.fail_with("ddragon.leagueoflegends.com", HttpError {
+            kind: HttpErrorKind.Network,
+            message: "should not hit network on cache hit",
+        }),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs() } {
+        // Cold load populates MemFs cache
+        let cat1 = provide { MockTransport(routes) } { load_catalog("16.24.1")? }
+        assert cat1.version == "16.24.1"
+        assert cat1.champions.len() == 4
+        assert cat1.rune_trees.len() == 2
+        assert champ_name(cat1, 157) == "Yasuo"
+
+        // Warm load must succeed even though transport always fails
+        let cat2 = provide { MockTransport(fail_routes) } { load_catalog("16.24.1")? }
+        assert cat2.version == "16.24.1"
+        assert cat2.champions.len() == 4
+        assert cat2.rune_trees.len() == 2
+        assert rune_name(cat2, 8010) == "Conqueror"
+    }
+}
+
+fn sample_items_json() -> str {
+    """
+    {"type":"item","version":"16.24.1","data":{
+        "6655":{"name":"Luden's Companion"},
+        "3020":{"name":"Sorcerer's Shoes"},
+        "3157":{"name":"Zhonya's Hourglass"},
+        "bad_key":{"name":"Ignored Item"}
+    }}
+    """
+}
+
+test "parse_items_json, item_name, and champ_title lookups" {
+    let items = parse_items_json(sample_items_json())?
+    assert items.len() == 3
+    let champs = parse_champions_json(sample_champions_json())?
+    let cat = StaticCatalog { version: "16.24.1", champions: champs, items: items }
+
+    assert item_name(cat, 6655) == "Luden's Companion"
+    assert item_name(cat, 3020) == "Sorcerer's Shoes"
+    assert item_name(cat, 99999) == "Item #99999"
+    assert champ_title(cat, 103) == "the Nine-Tailed Fox"
+    assert champ_title(cat, 99999) == ""
+}
+
+test "load_catalog caches item.json and serves warm hits" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/cdn/16.24.1/data/en_US/champion.json", 200, sample_champions_json()),
+        MockRoute.get("/cdn/16.24.1/data/en_US/runesReforged.json", 200, sample_runes_json()),
+        MockRoute.get("/cdn/16.24.1/data/en_US/item.json", 200, sample_items_json()),
+    ]
+    let fail_routes: Vec<MockRoute> = [
+        MockRoute.fail_with("ddragon.leagueoflegends.com", HttpError {
+            kind: HttpErrorKind.Network,
+            message: "should not hit network on cache hit",
+        }),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs() } {
+        let cat1 = provide { MockTransport(routes) } { load_catalog("16.24.1")? }
+        assert item_name(cat1, 3157) == "Zhonya's Hourglass"
+
+        let cat2 = provide { MockTransport(fail_routes) } { load_catalog("16.24.1")? }
+        assert item_name(cat2, 6655) == "Luden's Companion"
+    }
+}
+
+test "champ_key, rune_icon_path, style_icon_path, and summoner_spell_key" {
+    let champs = parse_champions_json(sample_champions_json())?
+    let cat = StaticCatalog { version: "16.24.1", champions: champs }
+    assert champ_key(cat, 64) == "LeeSin"
+    assert champ_key(cat, 99999) == ""
+    assert summoner_spell_key(4) == "SummonerFlash"
+    assert summoner_spell_key(14) == "SummonerDot"
+    assert rune_icon_path(cat, 5008).contains("AdaptiveForce")
+    assert style_icon_path(cat, 8100).contains("Domination")
+    assert champ_icon_url("16.24.1", "Ahri").ends_with("/16.24.1/img/champion/Ahri.png")
+    assert item_icon_url("16.24.1", 6655).ends_with("/16.24.1/img/item/6655.png")
+}
+
+fn sample_items_with_gold_json() -> str {
+    """
+    {"type":"item","version":"16.24.1","data":{
+        "1056":{"name":"Doran's Ring","gold":{"base":400,"total":400}},
+        "3020":{"name":"Sorcerer's Shoes","gold":{"base":300,"total":1100}},
+        "6655":{"name":"Luden's Companion","gold":{"total":2850}},
+        "3157":{"name":"Zhonya's Hourglass","gold":{"total":3250}},
+        "3089":{"name":"Rabadon's Deathcap","gold":{"total":3600}},
+        "3135":{"name":"Void Staff","gold":{"total":3000}},
+        "3116":{"name":"Rylai's Crystal Scepter","gold":{"total":2600}},
+        "3102":{"name":"Banshee's Veil","gold":{"total":3100}},
+        "4645":{"name":"Shadowflame","gold":{"total":3200}},
+        "9001":{"name":"No Gold Entry"},
+        "bad_key":{"name":"Ignored","gold":{"total":999}}
+    }}
+    """
+}
+
+test "parse_items_with_gold_json extracts names and gold totals" {
+    let (items, golds) = parse_items_with_gold_json(sample_items_with_gold_json())?
+    assert items.len() == 10
+    assert golds.len() == 9
+
+    let cat = StaticCatalog { version: "16.24.1", items: items, item_gold: golds }
+    assert item_name(cat, 6655) == "Luden's Companion"
+    assert item_gold(cat, 1056) == 400
+    assert item_gold(cat, 3020) == 1100
+    assert item_gold(cat, 6655) == 2850
+    assert item_gold(cat, 3089) == 3600
+    assert item_gold(cat, 9001) == 0
+    assert item_gold(cat, 99999) == 0
+}
+
+test "build_catalog_indexes populates O(1) lookup maps including shards and styles" {
+    let champs = parse_champions_json(sample_champions_json())?
+    let runes_json = """
+    [
+        {
+            "id": 8000,
+            "key": "Precision",
+            "name": "Precision",
+            "slots": [
+                {"runes": [
+                    {"id": 8010, "key": "Conqueror", "name": "Conqueror", "icon": "perk-images/Styles/Precision/Conqueror/Conqueror.png"}
+                ]}
+            ]
+        },
+        {
+            "id": 8100,
+            "key": "Domination",
+            "name": "Domination",
+            "slots": [
+                {"runes": [
+                    {"id": 8112, "key": "Electrocute", "name": "Electrocute", "icon": ""}
+                ]}
+            ]
+        }
+    ]
+    """
+    let trees = parse_runes_json(runes_json)?
+    let cat = StaticCatalog { version: "16.24.1", champions: champs, rune_trees: trees }
+    build_catalog_indexes(mut cat)
+
+    assert cat.champ_idx.len() == 4
+    assert champ_name(cat, 103) == "Ahri"
+    assert champ_title(cat, 103) == "the Nine-Tailed Fox"
+    assert champ_key(cat, 62) == "MonkeyKing"
+    assert champ_name(cat, 99999) == "Champ #99999"
+    assert champ_title(cat, 99999) == ""
+    assert champ_key(cat, 99999) == ""
+
+    assert cat.rune_name_map.len() == 9
+    assert rune_name(cat, 8010) == "Conqueror"
+    assert rune_name(cat, 8112) == "Electrocute"
+    assert rune_name(cat, 5008) == "Adaptive Force"
+    assert rune_name(cat, 5005) == "Attack Speed"
+    assert rune_name(cat, 5007) == "Ability Haste"
+    assert rune_name(cat, 5010) == "Move Speed"
+    assert rune_name(cat, 5001) == "Health Scaling"
+    assert rune_name(cat, 5011) == "Health"
+    assert rune_name(cat, 5013) == "Tenacity & Slow Resist"
+    assert rune_name(cat, 99999) == "Rune #99999"
+
+    assert rune_icon_path(cat, 8010) == "perk-images/Styles/Precision/Conqueror/Conqueror.png"
+    assert rune_icon_path(cat, 8112) == ""
+    assert rune_icon_path(cat, 5013) == "perk-images/StatMods/StatModsTenacityIcon.png"
+    assert rune_icon_path(cat, 99999) == ""
+
+    assert cat.style_name_map.len() == 5
+    assert style_name(cat, 8000) == "Precision"
+    assert style_name(cat, 8100) == "Domination"
+    assert style_name(cat, 8200) == "Sorcery"
+    assert style_name(cat, 8300) == "Inspiration"
+    assert style_name(cat, 8400) == "Resolve"
+    assert style_name(cat, 9999) == "Style #9999"
+}
+
+test "assemble_full_build deduplicates late items, caps at 3, and sums gold" {
+    let (items, golds) = parse_items_with_gold_json(sample_items_with_gold_json())?
+    let cat = StaticCatalog { version: "16.24.1", items: items, item_gold: golds }
+
+    let stats = ChampionStats {
+        champion_id: 103,
+        role: Role.Mid,
+        tier: RankTier.EmeraldPlus,
+        patch: "16.24.1",
+        starting_items: [CoreItemBuild { item_ids: [1056, 2003] }],
+        boots: [CoreItemBuild { item_ids: [3020] }],
+        core_items: [CoreItemBuild { item_ids: [6655, 4645, 3157] }],
+        last_items: [
+            CoreItemBuild { item_ids: [0] },
+            CoreItemBuild { item_ids: [3020] },
+            CoreItemBuild { item_ids: [3157] },
+            CoreItemBuild { item_ids: [3089] },
+            CoreItemBuild { item_ids: [3089] },
+            CoreItemBuild { item_ids: [3135] },
+            CoreItemBuild { item_ids: [3102] },
+            CoreItemBuild { item_ids: [3116] },
+        ],
+    }
+    let ov = ChampOverview { stats: stats }
+    let plan = assemble_full_build(ov, cat)
+
+    assert plan.starter_ids.len() == 2
+    assert plan.starter_ids[0] == 1056
+    assert plan.boots_id == 3020
+    assert plan.core_ids.len() == 3
+    assert plan.core_ids[0] == 6655
+    assert plan.core_ids[1] == 4645
+    assert plan.core_ids[2] == 3157
+    assert plan.late_ids.len() == 3
+    assert plan.late_ids[0] == 3089
+    assert plan.late_ids[1] == 3135
+    assert plan.late_ids[2] == 3102
+    // boots (1100) + core (2850 + 3200 + 3250) + late (3600 + 3000 + 3100)
+    assert plan.total_gold == 20100
+    assert plan.source_label == "OP.GG Ranked (Emerald+) · Patch 16.24.1"
+
+    let empty_ov = ChampOverview {
+        stats: ChampionStats {
+            champion_id: 103,
+            tier: RankTier.Master,
+            patch: "16.24.1",
+        },
+    }
+    let empty_plan = assemble_full_build(empty_ov, cat)
+    assert empty_plan.starter_ids.len() == 0
+    assert empty_plan.boots_id == 0
+    assert empty_plan.core_ids.len() == 0
+    assert empty_plan.late_ids.len() == 0
+    assert empty_plan.total_gold == 0
+    assert empty_plan.source_label == "OP.GG Ranked (Master) · Patch 16.24.1"
+}

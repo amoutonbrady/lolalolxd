@@ -1,0 +1,691 @@
+namespace lolalolxd
+
+fn sample_creds() -> LcuCredentials {
+    LcuCredentials {
+        port: 54321,
+        password: "secret-token-xyz",
+        protocol: "https",
+        pid: 12345,
+    }
+}
+
+fn sample_build() -> RuneBuild {
+    let perks: Vec<u64> = [8112, 8143, 8138, 8106, 8226, 8236, 5008, 5008, 5001]
+    RuneBuild {
+        primary_style_id: 8100,
+        sub_style_id: 8200,
+        selected_perk_ids: perks,
+        label: "Electrocute",
+    }
+}
+
+test "parse_lockfile valid" {
+    let creds = parse_lockfile("LeagueClient:9876:51234:myPass123:https\n")
+    assert creds.is_some()
+    let .Some(c) = creds else { return }
+    assert c.pid == 9876
+    assert c.port == 51234
+    assert c.password == "myPass123"
+    assert c.protocol == "https"
+}
+
+test "parse_lockfile invalid" {
+    assert parse_lockfile("").is_none()
+    assert parse_lockfile("incomplete:123:456").is_none()
+    assert parse_lockfile("LeagueClient:1:0:pw:https").is_none()
+    assert parse_lockfile("LeagueClient:1:notaport:pw:https").is_none()
+    assert parse_lockfile("LeagueClient:1:5000::https").is_none()
+}
+
+test "parse_cmdline_credentials valid" {
+    let cmd = r#""C:\Riot Games\League of Legends\LeagueClientUx.exe" "--remoting-auth-token=AbC123_xy" "--app-port=59999" "--app-pid=4242""#
+    let creds = parse_cmdline_credentials(cmd)
+    assert creds.is_some()
+    let .Some(c) = creds else { return }
+    assert c.port == 59999
+    assert c.password == "AbC123_xy"
+    assert c.protocol == "https"
+    assert c.pid == 4242
+}
+
+test "parse_cmdline_credentials unquoted and missing" {
+    let cmd = "LeagueClientUx.exe --app-port=40123 --remoting-auth-token=tok99"
+    let .Some(c) = parse_cmdline_credentials(cmd) else {
+        assert false
+        return
+    }
+    assert c.port == 40123
+    assert c.password == "tok99"
+    assert parse_cmdline_credentials("LeagueClientUx.exe --app-port=40123").is_none()
+    assert parse_cmdline_credentials("LeagueClientUx.exe --remoting-auth-token=tok").is_none()
+}
+
+test "fetch_summoner_name and fetch_gameflow_phase" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.get(
+            "/lol-summoner/v1/current-summoner",
+            200,
+            r#"{"gameName":"Faker","tagLine":"KR1","displayName":"HideOnBush"}"#,
+        ),
+        MockRoute.get("/lol-gameflow/v1/gameflow-phase", 200, "\"ChampSelect\"\n"),
+    ]
+    provide { MockTransport(routes) } {
+        let name = fetch_summoner_name(sample_creds())
+        assert name == .Some("Faker#KR1")
+        let phase = fetch_gameflow_phase(sample_creds())
+        assert phase == "ChampSelect"
+    }
+}
+
+test "fetch_gameflow_phase offline on error" {
+    let routes: Vec<MockRoute> = []
+    provide { MockTransport(routes) } {
+        assert fetch_gameflow_phase(sample_creds()) == "Offline"
+    }
+}
+
+test "parse_champ_select_json with intent fallback" {
+    let json = r#"{
+        "localPlayerCellId": 2,
+        "timer": {"phase": "BAN_PICK"},
+        "myTeam": [
+            {"cellId": 1, "championId": 81, "championPickIntent": 0, "assignedPosition": "bottom"},
+            {"cellId": 2, "championId": 0, "championPickIntent": 103, "assignedPosition": "middle"}
+        ],
+        "theirTeam": [
+            {"cellId": 6, "championId": 238},
+            {"cellId": 7, "championId": 157}
+        ],
+        "bans": {"myTeamBans": [11], "theirTeamBans": [142]}
+    }"#
+    let .Some(cs) = parse_champ_select_json(json) else {
+        assert false
+        return
+    }
+    assert cs.active
+    assert cs.local_cell_id == 2
+    assert cs.my_champion_id == 103
+    assert cs.my_role == Role.Mid
+    assert cs.phase == "BAN_PICK"
+    assert cs.ally_champion_ids.len() == 1
+    assert cs.ally_champion_ids[0] == 81
+    assert cs.enemy_champion_ids.len() == 2
+    assert cs.enemy_champion_ids[0] == 238
+    assert cs.enemy_champion_ids[1] == 157
+    assert cs.banned_champion_ids.len() == 2
+}
+
+test "parse_perk_pages_json parses editable and preset pages" {
+    let json = r#"[
+        {"id":10,"name":"Preset: Precision","primaryStyleId":8000,"subStyleId":8200,"selectedPerkIds":[8005,9111],"current":false,"isEditable":false,"isValid":true},
+        {"id":20,"name":"Blood: Ahri Mid","primaryStyleId":8100,"subStyleId":8200,"selectedPerkIds":[8112,8143],"current":true,"isEditable":true,"isValid":true}
+    ]"#
+    let pages = parse_perk_pages_json(json)
+    assert pages.len() == 2
+    assert pages[0].id == 10
+    assert !pages[0].is_editable
+    assert pages[1].id == 20
+    assert pages[1].is_editable
+    assert pages[1].is_active
+    assert pages[1].selected_perk_ids.len() == 2
+}
+
+test "build_perk_page_json format" {
+    let json = build_perk_page_json("Blood: Ahri", sample_build())
+    assert json.contains("\"name\":\"Blood: Ahri\"")
+    assert json.contains("\"primaryStyleId\":8100")
+    assert json.contains("\"subStyleId\":8200")
+    assert json.contains("\"selectedPerkIds\":[8112,8143,8138,8106,8226,8236,5008,5008,5001]")
+    assert json.contains("\"current\":true")
+}
+
+test "export_rune_page updates existing Blood page" {
+    let pages_json = r#"[
+        {"id":1,"name":"Riot Preset","isEditable":false,"current":false},
+        {"id":42,"name":"Blood: Old","isEditable":true,"current":false}
+    ]"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.exact(HttpMethod.Get, "https://127.0.0.1:54321/lol-perks/v1/pages", 200, pages_json),
+        MockRoute.exact(HttpMethod.Put, "https://127.0.0.1:54321/lol-perks/v1/pages/42", 204, ""),
+    ]
+    provide { MockTransport(routes) } {
+        let res = export_rune_page(sample_creds(), "Blood: Ahri Mid", sample_build())
+        assert res.ok
+        assert res.exported_id == 42
+    }
+}
+
+test "export_rune_page creates new page" {
+    let pages_json = r#"[
+        {"id":1,"name":"Riot Preset","isEditable":false,"current":false}
+    ]"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.exact(HttpMethod.Get, "https://127.0.0.1:54321/lol-perks/v1/pages", 200, pages_json),
+        MockRoute.exact(HttpMethod.Post, "https://127.0.0.1:54321/lol-perks/v1/pages", 200, r#"{"id":77}"#),
+    ]
+    provide { MockTransport(routes) } {
+        let res = export_rune_page(sample_creds(), "Blood: Zed Mid", sample_build())
+        assert res.ok
+        assert res.exported_id == 77
+    }
+}
+
+test "export_rune_page full slots replaces editable not preset" {
+    let pages_json = r#"[
+        {"id":1,"name":"Riot Preset","isEditable":false,"current":true},
+        {"id":55,"name":"My Custom Page","isEditable":true,"current":false}
+    ]"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.exact(HttpMethod.Get, "https://127.0.0.1:54321/lol-perks/v1/pages", 200, pages_json),
+        MockRoute.exact(HttpMethod.Post, "https://127.0.0.1:54321/lol-perks/v1/pages", 400, r#"{"message":"Max pages"}"#),
+        MockRoute.exact(HttpMethod.Put, "https://127.0.0.1:54321/lol-perks/v1/pages/55", 204, ""),
+    ]
+    provide { MockTransport(routes) } {
+        let res = export_rune_page(sample_creds(), "Blood: Lux Mid", sample_build())
+        assert res.ok
+        assert res.exported_id == 55
+    }
+}
+
+test "export_rune_page never touches non editable preset" {
+    let pages_json = r#"[
+        {"id":1,"name":"Riot Preset","isEditable":false,"current":true}
+    ]"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.exact(HttpMethod.Get, "https://127.0.0.1:54321/lol-perks/v1/pages", 200, pages_json),
+        MockRoute.exact(HttpMethod.Post, "https://127.0.0.1:54321/lol-perks/v1/pages", 400, r#"{"message":"Max pages"}"#),
+    ]
+    provide { MockTransport(routes) } {
+        let res = export_rune_page(sample_creds(), "Blood: Ahri Mid", sample_build())
+        assert !res.ok
+        assert res.message.contains("no editable page")
+    }
+}
+
+test "export_deduper" {
+    let d = ExportDeduper {}
+    let k1 = make_export_key(103, Role.Mid, RankTier.EmeraldPlus, sample_build())
+    assert should_export(d, k1)
+    mark_exported(mut d, k1)
+    assert !should_export(d, k1)
+    let k2 = make_export_key(238, Role.Mid, RankTier.EmeraldPlus, sample_build())
+    assert should_export(d, k2)
+    reset(mut d)
+    assert should_export(d, k1)
+}
+
+test "compute_objective_timers calculates respawn times" {
+    let events: Vec<LiveEvent> = [
+        LiveEvent { event_id: 1, event_name: "DragonKill", event_time: 400.0 },
+        LiveEvent { event_id: 2, event_name: "BaronKill", event_time: 1300.0 },
+    ]
+    let timers = compute_objective_timers(events.view_of(), 500.0)
+    assert timers.len() == 2
+    // Dragon respawn: 400 + 300 = 700, remaining 200
+    assert timers[0].name == "Dragon"
+    assert timers[0].spawn_time == 700.0
+    assert !timers[0].alive
+    assert timers[0].seconds_remaining == 200.0
+    // Baron respawn: 1300 + 360 = 1660, remaining 1160
+    assert timers[1].name == "Baron"
+    assert timers[1].spawn_time == 1660.0
+    assert !timers[1].alive
+    assert timers[1].seconds_remaining == 1160.0
+}
+
+test "fetch_live_game parses full live client payload" {
+    let gs = r#"{"gameTime": 750.0, "gameMode": "CLASSIC"}"#
+    let active = r#"{"summonerName": "PlayerOne", "currentGold": 1450.5}"#
+    let players = r#"[{"summonerName":"PlayerOne","championName":"Ahri","team":"ORDER","position":"MIDDLE","level":10,"scores":{"kills":5,"deaths":1,"assists":4,"creepScore":120},"isDead":false,"respawnTimer":0.0}]"#
+    let events = r#"{"Events":[{"EventID":1,"EventName":"DragonKill","EventTime":450.0,"KillerName":"PlayerOne"}]}"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/liveclientdata/gamestats", 200, gs),
+        MockRoute.get("/liveclientdata/activeplayer", 200, active),
+        MockRoute.get("/liveclientdata/playerlist", 200, players),
+        MockRoute.get("/liveclientdata/eventdata", 200, events),
+    ]
+    provide { MockTransport(routes) } {
+        let .Some(live) = fetch_live_game() else {
+            assert false
+            return
+        }
+        assert live.connected
+        assert live.game_time == 750.0
+        assert live.active_player_name == "PlayerOne"
+        assert live.active_champion_name == "Ahri"
+        assert live.players.len() == 1
+        assert live.players[0].is_active_player
+        assert live.players[0].kills == 5
+        assert live.objectives[0].name == "Dragon"
+        assert live.objectives[0].alive
+    }
+}
+
+test "parse_live_game extracts active_level and ability levels" {
+    let gs = r#"{"gameTime": 620.0, "gameMode": "CLASSIC"}"#
+    let active = r#"{
+        "summonerName": "PlayerOne",
+        "currentGold": 900.0,
+        "level": 7,
+        "abilities": {
+            "Q": {"abilityLevel": 4},
+            "W": {"abilityLevel": 1},
+            "E": {"abilityLevel": 1},
+            "R": {"abilityLevel": 1}
+        }
+    }"#
+    let players = r#"[{"summonerName":"PlayerOne","championName":"Ahri","team":"ORDER","position":"MIDDLE","level":6,"scores":{"kills":2,"deaths":0,"assists":1,"creepScore":70},"isDead":false,"respawnTimer":0.0}]"#
+    let .Some(live) = parse_live_game(gs, active, players, "") else {
+        assert false
+        return
+    }
+    assert live.active_level == 7
+    assert live.ability_q_level == 4
+    assert live.ability_w_level == 1
+    assert live.ability_e_level == 1
+    assert live.ability_r_level == 1
+
+    // Fallback to playerlist level when activePlayer.level is missing.
+    let active_no_level = r#"{
+        "summonerName": "PlayerOne",
+        "currentGold": 450.0,
+        "abilities": {
+            "Q": {"abilityLevel": 3},
+            "W": {"abilityLevel": 1},
+            "E": {"abilityLevel": 1},
+            "R": {"abilityLevel": 0}
+        }
+    }"#
+    let .Some(live_fb) = parse_live_game(gs, active_no_level, players, "") else {
+        assert false
+        return
+    }
+    assert live_fb.active_level == 6
+    assert live_fb.ability_q_level == 3
+    assert live_fb.ability_w_level == 1
+    assert live_fb.ability_e_level == 1
+    assert live_fb.ability_r_level == 0
+}
+
+test "parse_gameflow_session_roster maps teamOne/teamTwo and filters zero puuids" {
+    let json = r#"{
+        "phase": "InProgress",
+        "gameData": {
+            "gameId": 8088439321,
+            "teamOne": [
+                {"puuid": "abc-123", "championId": 103, "selectedPosition": "MIDDLE", "botPlayer": false},
+                {"puuid": "00000000-0000-0000-0000-000000000000", "championId": 27, "selectedPosition": "TOP", "botPlayer": true}
+            ],
+            "teamTwo": [
+                {"puuid": "def-456", "championId": 157, "selectedPosition": "MIDDLE", "botPlayer": false}
+            ]
+        }
+    }"#
+    let .Some(r) = parse_gameflow_session_roster(json) else {
+        assert false
+        return
+    }
+    assert r.game_id == 8088439321
+    assert r.players.len() == 3
+    assert r.players[0].team == "ORDER"
+    assert r.players[0].puuid == "abc-123"
+    assert r.players[0].champion_id == 103
+    assert r.players[0].position == "MIDDLE"
+    assert !r.players[0].is_bot
+    assert r.players[1].team == "ORDER"
+    assert r.players[1].puuid == ""
+    assert r.players[1].is_bot
+    assert r.players[2].team == "CHAOS"
+    assert r.players[2].puuid == "def-456"
+    assert r.players[2].champion_id == 157
+}
+
+test "parse_lcu_ranked_stats handles solo, apex, flex, prev, and unranked" {
+    let solo_json = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"PLATINUM","division":"I","leaguePoints":31,"wins":107,"losses":0}}}"#
+    let sc1 = PlayerScouting {}
+    parse_lcu_ranked_stats(solo_json, mut sc1)
+    assert sc1.rank_tier == "PLATINUM"
+    assert sc1.rank_division == "I"
+    assert sc1.rank_lp == 31
+    assert sc1.rank_queue == "SOLO"
+    assert format_rank_badge(sc1) == "PLAT I · 31LP"
+
+    let master_json = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"MASTER","division":"NA","leaguePoints":210,"wins":50,"losses":40}}}"#
+    let sc2 = PlayerScouting {}
+    parse_lcu_ranked_stats(master_json, mut sc2)
+    assert sc2.rank_division == ""
+    assert format_rank_badge(sc2) == "MASTER 210LP"
+
+    let flex_json = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"","division":"NA"},"RANKED_FLEX_SR":{"tier":"EMERALD","division":"III","leaguePoints":55}}}"#
+    let sc3 = PlayerScouting {}
+    parse_lcu_ranked_stats(flex_json, mut sc3)
+    assert sc3.rank_queue == "FLEX"
+    assert format_rank_badge(sc3) == "FLEX EMER III · 55LP"
+
+    let prev_json = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"","division":"NA","previousSeasonEndTier":"GOLD","previousSeasonEndDivision":"IV"}}}"#
+    let sc4 = PlayerScouting {}
+    parse_lcu_ranked_stats(prev_json, mut sc4)
+    assert sc4.rank_queue == "PREV"
+    assert format_rank_badge(sc4) == "PREV GOLD IV"
+
+    let unr_json = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"","division":"NA"},"RANKED_FLEX_SR":{"tier":"NONE","division":"NA"}}}"#
+    let sc5 = PlayerScouting {}
+    parse_lcu_ranked_stats(unr_json, mut sc5)
+    assert format_rank_badge(sc5) == "UNRANKED"
+}
+
+test "parse_lcu_match_history_kda skips remakes and handles perfect KDA" {
+    let mh_json = r#"{
+        "games": {
+            "games": [
+                {"gameDuration": 180, "participants": [{"stats": {"kills": 0, "deaths": 1, "assists": 0, "win": false}}]},
+                {"gameDuration": 1400, "participants": [{"stats": {"kills": 6, "deaths": 2, "assists": 4, "win": true}}]},
+                {"gameDuration": 1600, "participants": [{"stats": {"kills": 4, "deaths": 2, "assists": 8, "win": false}}]}
+            ]
+        }
+    }"#
+    let sc = PlayerScouting {}
+    parse_lcu_match_history_kda(mh_json, mut sc)
+    assert sc.recent_games == 2
+    assert sc.recent_wins == 1
+    assert sc.recent_kills == 10
+    assert sc.recent_deaths == 4
+    assert sc.recent_assists == 12
+    assert !sc.recent_perfect_kda
+    assert sc.recent_kda > 5.49 && sc.recent_kda < 5.51
+    assert sc.recent_win_rate > 0.49 && sc.recent_win_rate < 0.51
+
+    let perf_json = r#"{"games":{"games":[{"gameDuration":1200,"participants":[{"stats":{"kills":5,"deaths":0,"assists":7,"win":true}}]}]}}"#
+    let sc_perf = PlayerScouting {}
+    parse_lcu_match_history_kda(perf_json, mut sc_perf)
+    assert sc_perf.recent_perfect_kda
+    assert format_kda_ratio(5, 0, 7) == "Perfect"
+    assert format_kda_ratio(0, 0, 0) == "0.00"
+    assert format_kda_ratio(10, 4, 12) == "5.50"
+
+    let sc_empty = PlayerScouting {}
+    parse_lcu_match_history_kda(r#"{"games":{"games":[]}}"#, mut sc_empty)
+    assert sc_empty.recent_games == 0
+}
+
+test "fetch_live_scouting fetches roster, rank, and match history via MockTransport" {
+    let sess = r#"{"gameData":{"gameId":99,"teamOne":[{"puuid":"p1","championId":103,"selectedPosition":"MIDDLE","botPlayer":false}]}}"#
+    let rk = r#"{"queueMap":{"RANKED_SOLO_5x5":{"tier":"GOLD","division":"II","leaguePoints":44}}}"#
+    let mh = r#"{"games":{"games":[{"gameDuration":1500,"participants":[{"stats":{"kills":8,"deaths":2,"assists":6,"win":true}}]}]}}"#
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/lol-gameflow/v1/session", 200, sess),
+        MockRoute.get("/lol-ranked/v1/ranked-stats/p1", 200, rk),
+        MockRoute.get("/lol-match-history/v1/products/lol/p1/matches", 200, mh),
+    ]
+    provide { MockTransport(routes) } {
+        let (gid, players) = fetch_live_scouting(sample_creds())
+        assert gid == 99
+        assert players.len() == 1
+        assert players[0].champion_id == 103
+        assert players[0].team == "ORDER"
+        assert format_rank_badge(players[0]) == "GOLD II · 44LP"
+        assert players[0].recent_games == 1
+        assert players[0].recent_win_rate == 1.0
+    }
+}
+
+test "compute_objective_timers_for_mode handles SWIFTPLAY and ARAM" {
+    let empty_ev: Vec<LiveEvent> = []
+    // At 19:01 (1141s) in Swiftplay, both Elder (15:00) and Baron (12:00) are already alive.
+    let sw = compute_objective_timers_for_mode(empty_ev.view_of(), 1141.0, "SWIFTPLAY")
+    assert sw.len() == 2
+    assert sw[0].name == "Elder"
+    assert sw[0].alive
+    assert sw[1].name == "Baron"
+    assert sw[1].alive
+
+    // After an Elder kill at 15:30 (930s) in Swiftplay, Elder respawns at 21:30 (1290s).
+    let elder_ev: Vec<LiveEvent> = [LiveEvent { event_id: 1, event_name: "DragonKill", event_time: 930.0 }]
+    let sw2 = compute_objective_timers_for_mode(elder_ev.view_of(), 1141.0, "SWIFTPLAY")
+    assert sw2.len() == 2
+    assert sw2[0].name == "Elder"
+    assert !sw2[0].alive
+    assert sw2[0].spawn_time == 1290.0
+    assert sw2[0].seconds_remaining == 149.0
+
+    // ARAM has no Dragon/Baron objectives.
+    let aram = compute_objective_timers_for_mode(empty_ev.view_of(), 600.0, "ARAM")
+    assert aram.is_empty()
+    let lg_aram = LiveGameState { connected: true, game_time: 600.0, game_mode: "ARAM", objectives: aram }
+    let tel_aram = compute_hud_telemetry(lg_aram)
+    assert !tel_aram.has_objectives
+
+    // compute_hud_telemetry sets dragon_label to ELDER for Elder objectives.
+    let lg_sw = LiveGameState { connected: true, game_time: 1141.0, game_mode: "SWIFTPLAY", objectives: sw2 }
+    let tel_sw = compute_hud_telemetry(lg_sw)
+    assert tel_sw.has_objectives
+    assert tel_sw.dragon_label == "ELDER"
+    assert !tel_sw.dragon_alive
+    assert tel_sw.baron_alive
+}
+
+test "parse_live_game extracts items, gold, ward score, runes, and summoner spells" {
+    let gs = r#"{"gameTime": 600.0, "gameMode": "CLASSIC"}"#
+    let active = r#"{"summonerName": "Me#EUW", "currentGold": 1200.0, "level": 9}"#
+    let players = r#"[
+        {
+            "summonerName": "Me#EUW",
+            "championName": "Ashe",
+            "team": "ORDER",
+            "position": "BOTTOM",
+            "level": 9,
+            "scores": {"kills": 3, "deaths": 1, "assists": 4, "creepScore": 80, "wardScore": 14.5},
+            "items": [
+                {"itemID": 3031, "price": 3400, "count": 1, "slot": 0},
+                {"itemID": 3006, "price": 1100, "count": 1, "slot": 1},
+                {"itemID": 3340, "price": 0, "count": 1, "slot": 6}
+            ],
+            "runes": {
+                "keystone": {"id": 8008},
+                "primaryRuneTree": {"id": 8000},
+                "secondaryRuneTree": {"id": 8300}
+            },
+            "summonerSpells": {
+                "summonerSpellOne": {"rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName", "displayName": "Flash"},
+                "summonerSpellTwo": {"rawDisplayName": "", "displayName": "Heal"}
+            }
+        }
+    ]"#
+    let .Some(lg) = parse_live_game(gs, active, players, "") else {
+        assert false
+        return
+    }
+    assert lg.players.len() == 1
+    let p = lg.players[0]
+    assert p.ward_score > 14.4 && p.ward_score < 14.6
+    assert p.item_ids.len() == 2
+    assert p.item_ids[0] == 3031
+    assert p.item_ids[1] == 3006
+    assert p.trinket_id == 3340
+    assert p.item_gold == 4500
+    assert p.keystone_id == 8008
+    assert p.primary_style_id == 8000
+    assert p.sub_style_id == 8300
+    assert p.spell1_key == "SummonerFlash"
+    assert p.spell2_key == "SummonerHeal"
+}
+
+test "parse_lcu_match_history_kda computes streak, champ stats, and CS per min" {
+    let json = r#"{
+        "games": {
+            "games": [
+                {"gameDuration": 1800, "participants": [{"championId": 22, "stats": {"kills": 8, "deaths": 2, "assists": 6, "win": true, "totalMinionsKilled": 200, "neutralMinionsKilled": 10}}]},
+                {"gameDuration": 1800, "participants": [{"championId": 22, "stats": {"kills": 5, "deaths": 3, "assists": 7, "win": true, "totalMinionsKilled": 180, "neutralMinionsKilled": 0}}]},
+                {"gameDuration": 1800, "participants": [{"championId": 103, "stats": {"kills": 3, "deaths": 1, "assists": 4, "win": true, "totalMinionsKilled": 210, "neutralMinionsKilled": 0}}]},
+                {"gameDuration": 1800, "participants": [{"championId": 22, "stats": {"kills": 1, "deaths": 5, "assists": 2, "win": false, "totalMinionsKilled": 150, "neutralMinionsKilled": 0}}]}
+            ]
+        }
+    }"#
+    let sc = PlayerScouting { champion_id: 22 }
+    parse_lcu_match_history_kda(json, mut sc)
+    assert sc.recent_games == 4
+    assert sc.recent_wins == 3
+    assert sc.win_streak == 3
+    assert sc.champ_games == 3
+    assert sc.champ_wins == 2
+    assert sc.recent_cs_per_min > 6.2 && sc.recent_cs_per_min < 6.4
+}
+
+test "compute_player_tags produces high-signal Porofessor-style tags" {
+    let hot_main = PlayerScouting {
+        recent_games: 20, recent_wins: 14, recent_win_rate: 0.70,
+        recent_kda: 4.1, win_streak: 4, champ_games: 8, champ_wins: 6, recent_cs_per_min: 8.2,
+    }
+    let t1 = compute_player_tags(hot_main)
+    assert t1.len() == 2
+    assert t1[0].label == "HOT 4W"
+    assert t1[0].tone == 1u8
+    assert t1[1].label == "MAIN 8G"
+    assert t1[1].tone == 2u8
+
+    let cold_first = PlayerScouting {
+        recent_games: 15, recent_wins: 5, recent_win_rate: 0.33,
+        recent_kda: 1.5, win_streak: -4, champ_games: 0, champ_wins: 0,
+    }
+    let t2 = compute_player_tags(cold_first)
+    assert t2.len() == 2
+    assert t2[0].label == "COLD 4L"
+    assert t2[0].tone == 5u8
+    assert t2[1].label == "FIRST TIME"
+    assert t2[1].tone == 4u8
+}
+
+test "compute_gold_diff uses exact active gold and max(item, earned) for others" {
+    let lg = LiveGameState {
+        connected: true,
+        game_time: 610.0,
+        current_gold: 1200.0,
+        players: [
+            LivePlayer { summoner_name: "Me", champion_name: "Ahri", team: "ORDER", position: "MIDDLE", kills: 2, assists: 1, creep_score: 80, item_gold: 3200, is_active_player: true },
+            LivePlayer { summoner_name: "Opp", champion_name: "Yasuo", team: "CHAOS", position: "MIDDLE", kills: 0, assists: 0, creep_score: 60, item_gold: 1100 },
+        ],
+    }
+    let gsum = compute_gold_diff(lg)
+    assert gsum.blue_item_gold == 3200
+    assert gsum.red_item_gold == 1100
+    assert gsum.item_diff_blue_minus_red == 2100
+    // Active player: 3200 + 1200 = 4400
+    assert gsum.blue_est_gold == 4400
+    // Passive (610-110)*2.04 = 1020 + 500 = 1520; CS 60*21 = 1260 => 2780 > 1100 item_gold
+    assert gsum.red_est_gold == 2780
+    assert gsum.est_diff_blue_minus_red == 1620
+
+    let tel = compute_hud_telemetry(lg)
+    assert tel.lane_gold_diff == 1620
+    assert tel.team_gold_diff == 1620
+}
+
+test "parse_lcu_match_history_kda collects recent gameId and teamId keys" {
+    let json = r#"{
+        "games": {
+            "games": [
+                {"gameId": 1001, "gameDuration": 1800, "participants": [{"teamId": 100, "championId": 103, "stats": {"kills": 5, "deaths": 1, "assists": 7, "win": true}}]},
+                {"gameId": 1002, "gameDuration": 120, "participants": [{"teamId": 100, "championId": 103, "stats": {"kills": 0, "deaths": 0, "assists": 0, "win": false}}]},
+                {"gameId": 1003, "gameDuration": 1600, "participants": [{"teamId": 200, "championId": 103, "stats": {"kills": 3, "deaths": 2, "assists": 4, "win": false}}]}
+            ]
+        }
+    }"#
+    let sc = PlayerScouting { champion_id: 103 }
+    parse_lcu_match_history_kda(json, mut sc)
+    assert sc.recent_game_keys.len() == 2
+    assert sc.recent_game_keys[0] == "1001:100"
+    assert sc.recent_game_keys[1] == "1003:200"
+}
+
+test "assign_premade_groups detects same-team duos and trios and ignores noise" {
+    let players: Vec<PlayerScouting> = [
+        // Blue team duo (share 2 games on same team 100)
+        PlayerScouting { team: "ORDER", champion_id: 103, recent_game_keys: ["1:100", "2:100", "9:100"] },
+        PlayerScouting { team: "ORDER", champion_id: 157, recent_game_keys: ["1:100", "2:100", "8:200"] },
+        // Blue team solo (only 1 shared game with above, and opposing team in game 9)
+        PlayerScouting { team: "ORDER", champion_id: 64, recent_game_keys: ["1:100", "9:200", "7:100"] },
+        // Red team trio (connected via shared games on same team)
+        PlayerScouting { team: "CHAOS", champion_id: 11, recent_game_keys: ["10:200", "11:200", "12:200"] },
+        PlayerScouting { team: "CHAOS", champion_id: 17, recent_game_keys: ["10:200", "11:200", "13:100"] },
+        PlayerScouting { team: "CHAOS", champion_id: 238, recent_game_keys: ["12:200", "13:100", "10:200"] },
+    ]
+    assign_premade_groups(mut players)
+
+    assert players[0].premade_group_id == 1
+    assert players[0].premade_size == 2
+    assert players[0].premade_games_together == 2
+    assert format_premade_badge(players[0]) == "DUO A"
+
+    assert players[1].premade_group_id == 1
+    assert players[1].premade_size == 2
+
+    // Solo player rejected (only 1 same-team overlap)
+    assert players[2].premade_group_id == 0
+    assert players[2].premade_size == 0
+    assert format_premade_badge(players[2]) == ""
+
+    // Red team trio gets group A on CHAOS
+    assert players[3].premade_group_id == 1
+    assert players[3].premade_size == 3
+    assert players[4].premade_group_id == 1
+    assert players[4].premade_size == 3
+    assert players[5].premade_group_id == 1
+    assert players[5].premade_size == 3
+    assert format_premade_badge(players[3]) == "TRIO A"
+
+    let blue_team: Vec<PlayerScouting> = [
+        clone_player_scouting(players[0]),
+        clone_player_scouting(players[1]),
+        clone_player_scouting(players[2]),
+    ]
+    let red_team: Vec<PlayerScouting> = [
+        clone_player_scouting(players[3]),
+        clone_player_scouting(players[4]),
+        clone_player_scouting(players[5]),
+    ]
+    let blue_sum = format_team_premade_summary(blue_team.view_of())
+    let red_sum = format_team_premade_summary(red_team.view_of())
+    assert blue_sum == "DUO"
+    assert red_sum == "TRIO"
+}
+
+test "compute_team_avg_rank averages ranked players and skips unranked" {
+    let players: Vec<PlayerScouting> = [
+        PlayerScouting { rank_tier: "GOLD", rank_division: "IV" },     // 12
+        PlayerScouting { rank_tier: "EMERALD", rank_division: "IV" },  // 20
+        PlayerScouting { rank_tier: "", rank_division: "" },           // skipped
+    ]
+    let (tier, label) = compute_team_avg_rank(players.view_of())
+    assert tier == "PLATINUM"
+    assert label == "PLAT IV"
+
+    let apex: Vec<PlayerScouting> = [
+        PlayerScouting { rank_tier: "MASTER", rank_division: "" },     // 28
+        PlayerScouting { rank_tier: "CHALLENGER", rank_division: "" }, // 30
+    ]
+    let (atier, alabel) = compute_team_avg_rank(apex.view_of())
+    assert atier == "GRANDMASTER"
+    assert alabel == "GM"
+
+    let empty: Vec<PlayerScouting> = []
+    let (et, el) = compute_team_avg_rank(empty.view_of())
+    assert et == ""
+    assert el == ""
+}
+
+test "build_summoner_spells_json and make_spell_export_key" {
+    let json = build_summoner_spells_json(4, 14)
+    assert json.contains("\"spell1Id\":4")
+    assert json.contains("\"spell2Id\":14")
+    let key = make_spell_export_key(103, Role.Mid, 4, 14)
+    assert key == "103|mid|spells|4,14"
+}
+
+test "export_summoner_spells rejects zero spell ids" {
+    let creds = LcuCredentials { port: 12345, password: "pw" }
+    let routes: Vec<MockRoute> = []
+    provide { MockTransport(routes) } {
+        let res = export_summoner_spells(creds, 0, 4)
+        assert !res.ok
+    }
+}

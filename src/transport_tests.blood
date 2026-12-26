@@ -1,0 +1,85 @@
+namespace lolalolxd
+
+test "rank tier and role helpers" {
+    let tiers = RankTier.all_tiers()
+    assert tiers.len() == 14
+    assert RankTier.EmeraldPlus.api_slug() == "emerald_plus"
+    assert RankTier.EmeraldPlus.display_name() == "Emerald+"
+    assert RankTier.Challenger.api_slug() == "challenger"
+
+    let roles = Role.all_roles()
+    assert roles.len() == 5
+    assert Role.Adc.api_slug() == "adc"
+    assert Role.Mid.api_slug() == "mid"
+    assert Role.Support.lcu_position() == "utility"
+    assert Role.from_lcu_position("UTILITY") == Role.Support
+    assert Role.from_lcu_position("jungle") == Role.Jungle
+    assert Role.from_lcu_position("MID") == Role.Mid
+}
+
+test "build_curl_args enforces insecure_local only on localhost" {
+    let pub_req = HttpRequest {
+        method: HttpMethod.Get,
+        url: "https://ddragon.leagueoflegends.com/api/versions.json",
+        insecure_local: true,
+        timeout_secs: 10,
+    }
+    let pub_args = build_curl_args(pub_req, .None)
+    assert !pub_args.contains("-k")
+    assert pub_args.contains("https://ddragon.leagueoflegends.com/api/versions.json")
+
+    let local_req = HttpRequest {
+        method: HttpMethod.Put,
+        url: "https://127.0.0.1:54321/lol-perks/v1/pages/1",
+        insecure_local: true,
+        basic_auth: .Some("riot:secret"),
+        headers: [("Content-Type", "application/json")],
+        body: "{}",
+        timeout_secs: 5,
+    }
+    let local_args = build_curl_args(local_req, .Some("C:\\temp\\body.tmp"))
+    assert local_args.contains("-k")
+    assert local_args.contains("-u")
+    assert local_args.contains("riot:secret")
+    assert local_args.contains("--data-binary")
+    assert local_args.contains("@C:\\temp\\body.tmp")
+}
+
+test "parse_curl_output extracts body and status" {
+    let resp = parse_curl_output("{\"ok\":true}\n200")?
+    assert resp.status == 200
+    assert resp.body == "{\"ok\":true}"
+    assert resp.is_ok()
+
+    let multiline = parse_curl_output("line1\nline2\n404")?
+    assert multiline.status == 404
+    assert multiline.body == "line1\nline2"
+    assert !multiline.is_ok()
+
+    let bad = try parse_curl_output("oops\nnotanumber")
+    assert bad.is_err()
+}
+
+test "mock transport matches substring and exact routes" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.exact(HttpMethod.Get, "https://example.com/exact", 200, "exact-hit"),
+        MockRoute.get("/api/versions.json", 200, "[\"15.1.1\"]"),
+        MockRoute.fail_with("/boom", HttpError { kind: HttpErrorKind.Timeout, message: "timed out" }),
+    ]
+
+    provide { MockTransport(routes) } {
+        let r1 = HttpTransport.send(HttpRequest.get("https://example.com/exact"))?
+        assert r1.status == 200
+        assert r1.body == "exact-hit"
+
+        let r2 = HttpTransport.send(HttpRequest.get("https://ddragon.leagueoflegends.com/api/versions.json"))?
+        assert r2.status == 200
+        assert r2.body == "[\"15.1.1\"]"
+
+        let r3 = try HttpTransport.send(HttpRequest.get("https://example.com/boom"))
+        assert r3.is_err()
+
+        let r4 = try HttpTransport.send(HttpRequest.post_json("https://example.com/missing", "{}"))
+        assert r4.is_err()
+    }
+}

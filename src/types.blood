@@ -1,0 +1,583 @@
+namespace lolalolxd
+
+// Shared contract types and HttpTransport service for lolalolxd.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        HttpMethod.Get => "GET",
+        HttpMethod.Post => "POST",
+        HttpMethod.Put => "PUT",
+        HttpMethod.Patch => "PATCH",
+        HttpMethod.Delete => "DELETE",
+    }
+}
+
+pub struct HttpRequest {
+    pub method: HttpMethod = HttpMethod.Get,
+    pub url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub timeout_secs: u64 = 15,
+    pub insecure_local: bool = false,
+    pub basic_auth: Option<str> = .None,
+}
+
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone() }
+}
+
+pub fn HttpRequest.post_json(url: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: HttpMethod.Post,
+        url: url.clone(),
+        headers: [("Content-Type", "application/json"), ("Accept", "application/json")],
+        body: body.clone(),
+    }
+}
+
+pub fn HttpRequest.put_json(url: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: HttpMethod.Put,
+        url: url.clone(),
+        headers: [("Content-Type", "application/json"), ("Accept", "application/json")],
+        body: body.clone(),
+    }
+}
+
+pub fn HttpRequest.delete(url: str) -> HttpRequest {
+    HttpRequest {
+        method: HttpMethod.Delete,
+        url: url.clone(),
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u64,
+    pub body: str,
+}
+
+pub fn HttpResponse.is_ok(r: HttpResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HttpErrorKind {
+    Network,
+    Timeout,
+    HttpStatus,
+    Io,
+    InvalidRequest,
+}
+
+@derive(Eq, Show)
+pub struct HttpError {
+    pub kind: HttpErrorKind,
+    pub message: str,
+    pub status: u64 = 0,
+}
+
+pub service HttpTransport {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError };
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RankTier {
+    All,
+    Iron,
+    Bronze,
+    Silver,
+    Gold,
+    Platinum,
+    Emerald,
+    EmeraldPlus,
+    Diamond,
+    DiamondPlus,
+    Master,
+    MasterPlus,
+    Grandmaster,
+    Challenger,
+}
+
+pub fn RankTier.api_slug(t: RankTier) -> str {
+    match t {
+        RankTier.All => "all",
+        RankTier.Iron => "iron",
+        RankTier.Bronze => "bronze",
+        RankTier.Silver => "silver",
+        RankTier.Gold => "gold",
+        RankTier.Platinum => "platinum",
+        RankTier.Emerald => "emerald",
+        RankTier.EmeraldPlus => "emerald_plus",
+        RankTier.Diamond => "diamond",
+        RankTier.DiamondPlus => "diamond_plus",
+        RankTier.Master => "master",
+        RankTier.MasterPlus => "master_plus",
+        RankTier.Grandmaster => "grandmaster",
+        RankTier.Challenger => "challenger",
+    }
+}
+
+pub fn RankTier.display_name(t: RankTier) -> str {
+    match t {
+        RankTier.All => "All",
+        RankTier.Iron => "Iron",
+        RankTier.Bronze => "Bronze",
+        RankTier.Silver => "Silver",
+        RankTier.Gold => "Gold",
+        RankTier.Platinum => "Platinum",
+        RankTier.Emerald => "Emerald",
+        RankTier.EmeraldPlus => "Emerald+",
+        RankTier.Diamond => "Diamond",
+        RankTier.DiamondPlus => "Diamond+",
+        RankTier.Master => "Master",
+        RankTier.MasterPlus => "Master+",
+        RankTier.Grandmaster => "Grandmaster",
+        RankTier.Challenger => "Challenger",
+    }
+}
+
+pub fn RankTier.all_tiers() -> Vec<RankTier> {
+    [
+        RankTier.All,
+        RankTier.Iron,
+        RankTier.Bronze,
+        RankTier.Silver,
+        RankTier.Gold,
+        RankTier.Platinum,
+        RankTier.Emerald,
+        RankTier.EmeraldPlus,
+        RankTier.Diamond,
+        RankTier.DiamondPlus,
+        RankTier.Master,
+        RankTier.MasterPlus,
+        RankTier.Grandmaster,
+        RankTier.Challenger,
+    ]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    Top,
+    Jungle,
+    Mid,
+    Adc,
+    Support,
+}
+
+pub fn Role.api_slug(r: Role) -> str {
+    match r {
+        Role.Top => "top",
+        Role.Jungle => "jungle",
+        Role.Mid => "mid",
+        Role.Adc => "adc",
+        Role.Support => "support",
+    }
+}
+
+pub fn Role.display_name(r: Role) -> str {
+    match r {
+        Role.Top => "Top",
+        Role.Jungle => "Jungle",
+        Role.Mid => "Mid",
+        Role.Adc => "ADC",
+        Role.Support => "Support",
+    }
+}
+
+pub fn Role.lcu_position(r: Role) -> str {
+    match r {
+        Role.Top => "top",
+        Role.Jungle => "jungle",
+        Role.Mid => "middle",
+        Role.Adc => "bottom",
+        Role.Support => "utility",
+    }
+}
+
+pub fn Role.from_lcu_position(s: str) -> Role {
+    let norm = s.trim()
+    if norm == "top" || norm == "TOP" || norm == "Top" {
+        Role.Top
+    } else if norm == "jungle" || norm == "JUNGLE" || norm == "Jungle" {
+        Role.Jungle
+    } else if norm == "middle" || norm == "MIDDLE" || norm == "mid" || norm == "MID" || norm == "Mid" {
+        Role.Mid
+    } else if norm == "bottom" || norm == "BOTTOM" || norm == "adc" || norm == "ADC" || norm == "Adc" || norm == "bot" || norm == "BOT" {
+        Role.Adc
+    } else if norm == "utility" || norm == "UTILITY" || norm == "support" || norm == "SUPPORT" || norm == "Support" || norm == "sup" || norm == "SUP" {
+        Role.Support
+    } else {
+        Role.Mid
+    }
+}
+
+pub fn Role.all_roles() -> Vec<Role> {
+    [Role.Top, Role.Jungle, Role.Mid, Role.Adc, Role.Support]
+}
+
+pub struct ChampionInfo {
+    pub id: u64,
+    pub key: str,
+    pub name: str,
+    pub title: str = "",
+}
+
+pub struct RuneInfo {
+    pub id: u64,
+    pub key: str,
+    pub name: str,
+    pub icon: str = "",
+    pub tree_id: u64 = 0,
+    pub slot: u64 = 0,
+}
+
+pub struct RuneTreeInfo {
+    pub id: u64,
+    pub key: str,
+    pub name: str,
+    pub icon: str = "",
+    pub slots: Vec<Vec<RuneInfo>> = [],
+}
+
+pub struct TierListRow {
+    pub champion_id: u64 = 0,
+    pub role: Role = Role.Mid,
+    pub tier: u64 = 0,
+    pub rank: u64 = 0,
+    pub rank_prev: u64 = 0,
+    pub play: u64 = 0,
+    pub win_rate: f64 = 0.0,
+    pub pick_rate: f64 = 0.0,
+    pub ban_rate: f64 = 0.0,
+    pub kda: f64 = 0.0,
+    pub weak_against: Vec<u64> = [],
+}
+
+pub struct StaticCatalog {
+    pub version: str = "",
+    pub champions: Vec<ChampionInfo> = [],
+    pub rune_trees: Vec<RuneTreeInfo> = [],
+    pub items: Map<u64, str> = Map.new(),
+    pub summoner_spells: Map<u64, str> = Map.new(),
+    pub item_gold: Map<u64, u64> = Map.new(),
+    pub champ_idx: Map<u64, u64> = Map.new(),
+    pub rune_name_map: Map<u64, str> = Map.new(),
+    pub rune_icon_map: Map<u64, str> = Map.new(),
+    pub style_name_map: Map<u64, str> = Map.new(),
+}
+
+pub struct RuneBuild {
+    pub primary_style_id: u64,
+    pub sub_style_id: u64,
+    // 9 IDs: 4 primary + 2 secondary + 3 stat shards
+    pub selected_perk_ids: Vec<u64>,
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub pick_rate: f64 = 0.0,
+    pub win_rate: f64 = 0.0,
+    pub label: str = "",
+}
+
+pub struct SummonerSpellBuild {
+    pub spell_ids: Vec<u64> = [],
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub pick_rate: f64 = 0.0,
+    pub win_rate: f64 = 0.0,
+}
+
+pub struct CoreItemBuild {
+    pub item_ids: Vec<u64> = [],
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub pick_rate: f64 = 0.0,
+    pub win_rate: f64 = 0.0,
+}
+
+pub struct SkillOrder {
+    // e.g. ["Q", "W", "E", "Q", ...]
+    pub order: Vec<str> = [],
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub pick_rate: f64 = 0.0,
+    pub win_rate: f64 = 0.0,
+}
+
+pub struct CounterRow {
+    pub opponent_champion_id: u64,
+    pub opponent_name: str = "",
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub win_rate: f64 = 0.0,
+    pub lane_delta: f64 = 0.0,
+}
+
+pub struct MatchupDetail {
+    pub champion_id: u64,
+    pub opponent_champion_id: u64,
+    pub role: Role = Role.Mid,
+    pub tier: RankTier = RankTier.EmeraldPlus,
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub win_rate: f64 = 0.0,
+    pub rune_builds: Vec<RuneBuild> = [],
+    pub spell_builds: Vec<SummonerSpellBuild> = [],
+    pub core_items: Vec<CoreItemBuild> = [],
+    pub skill_orders: Vec<SkillOrder> = [],
+}
+
+pub struct GameLengthPoint {
+    pub minute: u64 = 0,
+    pub win_rate: f64 = 0.0,
+    pub rank: u64 = 0,
+}
+
+pub struct ChampionStats {
+    pub champion_id: u64,
+    pub champion_name: str = "",
+    pub role: Role = Role.Mid,
+    pub tier: RankTier = RankTier.EmeraldPlus,
+    pub patch: str = "",
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub pick_rate: f64 = 0.0,
+    pub win_rate: f64 = 0.0,
+    pub ban_rate: f64 = 0.0,
+    pub rune_builds: Vec<RuneBuild> = [],
+    pub spell_builds: Vec<SummonerSpellBuild> = [],
+    pub core_items: Vec<CoreItemBuild> = [],
+    pub starting_items: Vec<CoreItemBuild> = [],
+    pub boots: Vec<CoreItemBuild> = [],
+    pub skill_orders: Vec<SkillOrder> = [],
+    pub skill_max_orders: Vec<SkillOrder> = [],
+    pub last_items: Vec<CoreItemBuild> = [],
+    pub game_lengths: Vec<GameLengthPoint> = [],
+    pub counters: Vec<CounterRow> = [],
+}
+
+pub struct LcuCredentials {
+    pub port: u64,
+    pub password: str,
+    pub protocol: str = "https",
+    pub pid: u64 = 0,
+}
+
+pub struct LcuPerkPage {
+    pub id: u64 = 0,
+    pub name: str = "",
+    pub primary_style_id: u64 = 0,
+    pub sub_style_id: u64 = 0,
+    pub selected_perk_ids: Vec<u64> = [],
+    pub is_active: bool = false,
+    pub is_editable: bool = true,
+    pub is_valid: bool = true,
+}
+
+pub struct ChampSelectState {
+    pub active: bool = false,
+    pub local_cell_id: i64 = -1,
+    pub my_champion_id: u64 = 0,
+    pub my_role: Role = Role.Mid,
+    pub ally_champion_ids: Vec<u64> = [],
+    pub enemy_champion_ids: Vec<u64> = [],
+    pub banned_champion_ids: Vec<u64> = [],
+    pub phase: str = "",
+}
+
+pub struct LivePlayer {
+    pub summoner_name: str = "",
+    pub champion_name: str = "",
+    pub raw_champion_key: str = "",
+    pub team: str = "",
+    pub position: str = "",
+    pub level: u64 = 1,
+    pub kills: u64 = 0,
+    pub deaths: u64 = 0,
+    pub assists: u64 = 0,
+    pub creep_score: u64 = 0,
+    pub ward_score: f64 = 0.0,
+    pub item_ids: Vec<u64> = [],
+    pub trinket_id: u64 = 0,
+    pub item_gold: u64 = 0,
+    pub keystone_id: u64 = 0,
+    pub primary_style_id: u64 = 0,
+    pub sub_style_id: u64 = 0,
+    pub spell1_key: str = "",
+    pub spell2_key: str = "",
+    pub is_dead: bool = false,
+    pub respawn_timer: f64 = 0.0,
+    pub is_active_player: bool = false,
+}
+
+pub struct LiveSessionPlayer {
+    pub puuid: str = "",
+    pub team: str = "",
+    pub champion_id: u64 = 0,
+    pub position: str = "",
+    pub is_bot: bool = false,
+}
+
+pub struct LiveSessionRoster {
+    pub game_id: u64 = 0,
+    pub players: Vec<LiveSessionPlayer> = [],
+}
+
+pub struct PlayerScouting {
+    pub puuid: str = "",
+    pub team: str = "",
+    pub champion_id: u64 = 0,
+    pub position: str = "",
+    pub rank_tier: str = "",
+    pub rank_division: str = "",
+    pub rank_lp: u64 = 0,
+    pub rank_queue: str = "",
+    pub rank_wins: u64 = 0,
+    pub rank_losses: u64 = 0,
+    pub recent_games: u64 = 0,
+    pub recent_wins: u64 = 0,
+    pub recent_kills: u64 = 0,
+    pub recent_deaths: u64 = 0,
+    pub recent_assists: u64 = 0,
+    pub recent_kda: f64 = 0.0,
+    pub recent_perfect_kda: bool = false,
+    pub recent_win_rate: f64 = 0.0,
+    pub win_streak: i64 = 0,
+    pub champ_games: u64 = 0,
+    pub champ_wins: u64 = 0,
+    pub recent_cs_per_min: f64 = 0.0,
+    pub recent_game_keys: Vec<str> = [],
+    pub premade_group_id: u64 = 0,
+    pub premade_size: u64 = 0,
+    pub premade_games_together: u64 = 0,
+    pub loaded: bool = false,
+}
+
+pub struct PlayerTag {
+    pub label: str = "",
+    // 0 = muted, 1 = ok, 2 = gold, 3 = blue, 4 = warn, 5 = bad
+    pub tone: u8 = 0,
+}
+
+pub struct LiveEvent {
+    pub event_id: u64 = 0,
+    pub event_name: str = "",
+    pub event_time: f64 = 0.0,
+    pub killer_name: str = "",
+    pub victim_name: str = "",
+}
+
+pub struct ObjectiveTimer {
+    pub name: str = "",
+    pub spawn_time: f64 = 0.0,
+    pub alive: bool = false,
+    pub seconds_remaining: f64 = 0.0,
+}
+
+pub struct LiveGameState {
+    pub connected: bool = false,
+    pub game_time: f64 = 0.0,
+    pub game_mode: str = "",
+    pub active_player_name: str = "",
+    pub active_champion_name: str = "",
+    pub current_gold: f64 = 0.0,
+    pub active_level: u64 = 1,
+    pub ability_q_level: u64 = 0,
+    pub ability_w_level: u64 = 0,
+    pub ability_e_level: u64 = 0,
+    pub ability_r_level: u64 = 0,
+    pub players: Vec<LivePlayer> = [],
+    pub events: Vec<LiveEvent> = [],
+    pub objectives: Vec<ObjectiveTimer> = [],
+}
+
+pub struct FullBuildPlan {
+    pub starter_ids: Vec<u64> = [],
+    pub boots_id: u64 = 0,
+    pub core_ids: Vec<u64> = [],
+    pub late_ids: Vec<u64> = [],
+    pub total_gold: u64 = 0,
+    pub source_label: str = "",
+}
+
+pub struct ExoticBuild {
+    pub champion_id: u64 = 0,
+    pub champion_name: str = "",
+    pub title: str = "",
+    pub archetype: str = "",
+    pub role: Role = Role.Mid,
+    pub source: str = "",
+    pub summary: str = "",
+    pub runes: RuneBuild = RuneBuild { primary_style_id: 8100, sub_style_id: 8200, selected_perk_ids: [] },
+    pub spell_ids: Vec<u64> = [],
+    pub starter_ids: Vec<u64> = [],
+    pub boots_id: u64 = 0,
+    pub core_ids: Vec<u64> = [],
+    pub late_ids: Vec<u64> = [],
+    pub skill_order: Vec<str> = [],
+    pub skill_max: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AiProvider {
+    Ollama,
+    OpenAi,
+    Gemini,
+    Custom,
+}
+
+pub struct AiConfig {
+    pub provider: AiProvider = AiProvider.Ollama,
+    pub endpoint: str = "http://127.0.0.1:11434/v1/chat/completions",
+    pub model: str = "llama3.1",
+    pub api_key: str = "",
+}
+
+pub struct AiBuildRequest {
+    pub patch: str = "",
+    pub champion_id: u64 = 0,
+    pub champion_name: str = "",
+    pub role: Role = Role.Mid,
+    pub opponent_name: str = "",
+    pub game_mode: str = "CLASSIC",
+    pub allies: Vec<str> = [],
+    pub enemies: Vec<str> = [],
+    pub goal: str = "",
+}
+
+pub struct AiBuildRecommendation {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub provider_label: str = "",
+    pub build: ExoticBuild = ExoticBuild {},
+    pub reasoning: str = "",
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ScreenBounds {
+    pub width: u64 = 1920,
+    pub height: u64 = 1080,
+}
+
+pub struct ExportResult {
+    pub ok: bool,
+    pub message: str,
+    pub exported_id: u64 = 0,
+}
+
+pub struct AppConfig {
+    pub tier: RankTier = RankTier.EmeraldPlus,
+    pub server_region: str = "world",
+    pub auto_sync_lcu: bool = true,
+    pub auto_export_runes: bool = false,
+    pub poll_interval_ms: u64 = 2000,
+    pub lockfile_path: str = "",
+}

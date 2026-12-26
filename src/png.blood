@@ -1,0 +1,231 @@
+namespace lolalolxd
+
+// Minimal, zero-dependency pure-Blood PNG decoder for Data Dragon icons.
+// Supports 8-bit non-interlaced Gray (0), RGB (2), Indexed Palette (3 + tRNS),
+// Gray+Alpha (4), and RGBA (6). Output is straight-alpha sRGB RGBA8.
+
+pub struct DecodedImage {
+    pub width: u64,
+    pub height: u64,
+    pub rgba: Vec<u8>,
+}
+
+fn png_read_u32_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 24)
+        | (data[off + 1].to_u64() << 16)
+        | (data[off + 2].to_u64() << 8)
+        | data[off + 3].to_u64()
+}
+
+fn png_has_signature(data: [u8]) -> bool {
+    data.len() >= 8
+        && data[0] == 137u8
+        && data[1] == 80u8
+        && data[2] == 78u8
+        && data[3] == 71u8
+        && data[4] == 13u8
+        && data[5] == 10u8
+        && data[6] == 26u8
+        && data[7] == 10u8
+}
+
+fn png_chunk_is(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+pub fn decode_png(data: [u8]) -> Option<DecodedImage> {
+    if !png_has_signature(data) {
+        return .None
+    }
+
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let interlace: u8 = 0u8
+    let saw_ihdr = false
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let chunk_len = png_read_u32_be(data, pos)
+        let type_off = pos + 4
+        let body_off = pos + 8
+        if body_off + chunk_len + 4 > data.len() {
+            return .None
+        }
+
+        if png_chunk_is(data, type_off, 73u8, 72u8, 68u8, 82u8) {
+            // IHDR
+            if chunk_len < 13 {
+                return .None
+            }
+            width = png_read_u32_be(data, body_off)
+            height = png_read_u32_be(data, body_off + 4)
+            bit_depth = data[body_off + 8]
+            color_type = data[body_off + 9]
+            let comp = data[body_off + 10]
+            let filt = data[body_off + 11]
+            interlace = data[body_off + 12]
+            if width == 0 || height == 0 || width > 1024 || height > 1024 {
+                return .None
+            }
+            if bit_depth != 8u8 || comp != 0u8 || filt != 0u8 || interlace != 0u8 {
+                return .None
+            }
+            saw_ihdr = true
+        } else if png_chunk_is(data, type_off, 80u8, 76u8, 84u8, 69u8) {
+            // PLTE
+            palette.clear()
+            for i in 0..chunk_len {
+                palette.push(data[body_off + i])
+            }
+        } else if png_chunk_is(data, type_off, 116u8, 82u8, 78u8, 83u8) {
+            // tRNS
+            trns.clear()
+            for i in 0..chunk_len {
+                trns.push(data[body_off + i])
+            }
+        } else if png_chunk_is(data, type_off, 73u8, 68u8, 65u8, 84u8) {
+            // IDAT
+            for i in 0..chunk_len {
+                idat.push(data[body_off + i])
+            }
+        } else if png_chunk_is(data, type_off, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            break
+        }
+
+        pos = body_off + chunk_len + 4
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        return .None
+    }
+
+    let bpp: u64 = match color_type {
+        0u8 => 1,
+        2u8 => 3,
+        3u8 => 1,
+        4u8 => 2,
+        6u8 => 4,
+        _ => { return .None },
+    }
+    let stride = width * bpp
+    let expected = height * (1 + stride)
+    if expected > 4_194_304 {
+        return .None
+    }
+
+    let raw = try {
+        std.compress.deflate.inflate_zlib(
+            idat.view_of(),
+            std.compress.deflate.Options { max_out: 4_194_304 },
+        )?
+    } catch {
+        _ => { return .None },
+    }
+    if raw.len() < expected {
+        return .None
+    }
+
+    let prev: Vec<u8> = Vec.filled(stride, 0u8)
+    let cur: Vec<u8> = Vec.filled(stride, 0u8)
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+
+    for y in 0..height {
+        let row_off = y * (1 + stride)
+        let ftype = raw[row_off]
+        let cur_sl = cur.items.slice_mut(0, stride)
+        for x in 0..stride {
+            let v = raw[row_off + 1 + x].to_u64()
+            let a: u8 = if x >= bpp { cur_sl[x - bpp] } else { 0u8 }
+            let b: u8 = prev[x]
+            let c: u8 = if x >= bpp { prev[x - bpp] } else { 0u8 }
+            let out_b: u64 = match ftype {
+                0u8 => v,
+                1u8 => v + a.to_u64(),
+                2u8 => v + b.to_u64(),
+                3u8 => v + ((a.to_u64() + b.to_u64()) >> 1),
+                4u8 => v + png_paeth(a, b, c).to_u64(),
+                _ => { return .None },
+            }
+            cur_sl[x] = (out_b & 0xFF).to_u8()
+        }
+
+        // Expand scanline to RGBA8
+        if color_type == 6u8 {
+            for x in 0..stride {
+                rgba.push(cur[x])
+            }
+        } else if color_type == 2u8 {
+            for px in 0..width {
+                let off = px * 3
+                rgba.push(cur[off])
+                rgba.push(cur[off + 1])
+                rgba.push(cur[off + 2])
+                rgba.push(255u8)
+            }
+        } else if color_type == 0u8 {
+            for px in 0..width {
+                let g = cur[px]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(255u8)
+            }
+        } else if color_type == 4u8 {
+            for px in 0..width {
+                let off = px * 2
+                let g = cur[off]
+                let a = cur[off + 1]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(a)
+            }
+        } else if color_type == 3u8 {
+            for px in 0..width {
+                let idx = cur[px].to_u64()
+                let poff = idx * 3
+                if poff + 2 < palette.len() {
+                    rgba.push(palette[poff])
+                    rgba.push(palette[poff + 1])
+                    rgba.push(palette[poff + 2])
+                } else {
+                    rgba.push(0u8)
+                    rgba.push(0u8)
+                    rgba.push(0u8)
+                }
+                let a: u8 = if idx < trns.len() { trns[idx] } else { 255u8 }
+                rgba.push(a)
+            }
+        }
+
+        let prev_sl = prev.items.slice_mut(0, stride)
+        for x in 0..stride {
+            prev_sl[x] = cur[x]
+        }
+    }
+
+    .Some(DecodedImage { width: width, height: height, rgba: rgba })
+}

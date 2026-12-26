@@ -1,0 +1,521 @@
+namespace lolalolxd
+
+// Curated High-Elo OTP / Off-Meta exotic builds catalog and OP.GG off-role lookup.
+
+fn exotic_src_label() -> str {
+    "High-Elo OTP / Off-Meta Index"
+}
+
+fn exotic_rune_electrocute_sorcery() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8100,
+        sub_style_id: 8200,
+        selected_perk_ids: [8112, 8126, 8140, 8106, 8210, 8226, 5008, 5008, 5001],
+        label: "Electrocute + Sorcery",
+    }
+}
+
+fn exotic_rune_dark_harvest_sorcery() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8100,
+        sub_style_id: 8200,
+        selected_perk_ids: [8128, 8126, 8140, 8106, 8226, 8237, 5008, 5008, 5001],
+        label: "Dark Harvest + Sorcery",
+    }
+}
+
+fn exotic_rune_first_strike_sorcery() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8300,
+        sub_style_id: 8200,
+        selected_perk_ids: [8369, 8304, 8345, 8347, 8226, 8210, 5008, 5008, 5001],
+        label: "First Strike + Sorcery",
+    }
+}
+
+fn exotic_rune_comet_inspiration() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8200,
+        sub_style_id: 8300,
+        selected_perk_ids: [8229, 8226, 8210, 8237, 8345, 8347, 5008, 5008, 5001],
+        label: "Arcane Comet + Inspiration",
+    }
+}
+
+fn exotic_rune_hob_precision() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8100,
+        sub_style_id: 8000,
+        selected_perk_ids: [9923, 8126, 8140, 8106, 9111, 9104, 5005, 5008, 5001],
+        label: "Hail of Blades + Precision",
+    }
+}
+
+fn exotic_rune_pta_domination() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8000,
+        sub_style_id: 8100,
+        selected_perk_ids: [8005, 9111, 9104, 8014, 8126, 8106, 5005, 5008, 5001],
+        label: "Press the Attack + Domination",
+    }
+}
+
+fn exotic_rune_phase_rush_domination() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8200,
+        sub_style_id: 8100,
+        selected_perk_ids: [8230, 8226, 8210, 8237, 8126, 8106, 5008, 5008, 5001],
+        label: "Phase Rush + Domination",
+    }
+}
+
+fn exotic_rune_aery_domination() -> RuneBuild {
+    RuneBuild {
+        primary_style_id: 8200,
+        sub_style_id: 8100,
+        selected_perk_ids: [8214, 8226, 8210, 8237, 8126, 8106, 5008, 5008, 5001],
+        label: "Summon Aery + Domination",
+    }
+}
+
+fn exotic_clone_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+fn exotic_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+fn exotic_clone_rune_build(b: RuneBuild) -> RuneBuild {
+    RuneBuild {
+        primary_style_id: b.primary_style_id,
+        sub_style_id: b.sub_style_id,
+        selected_perk_ids: exotic_clone_u64_vec(b.selected_perk_ids.view_of()),
+        play: b.play,
+        win: b.win,
+        pick_rate: b.pick_rate,
+        win_rate: b.win_rate,
+        label: b.label.clone(),
+    }
+}
+
+fn exotic_build_skill_order_from_max(max: [str]) -> Vec<str> {
+    if max.len() < 3 {
+        return ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"]
+    }
+    let a = max[0].clone()
+    let b = max[1].clone()
+    let c = max[2].clone()
+    [
+        a.clone(), b.clone(), c.clone(),
+        a.clone(), a.clone(), "R",
+        a.clone(), b.clone(), a.clone(), b.clone(), "R",
+        b.clone(), b.clone(), c.clone(), c.clone(),
+    ]
+}
+
+fn exotic_all_curated() -> Vec<ExoticBuild> {
+    let src = exotic_src_label()
+    [
+        // 1. Alistar (12) - AP Burst Alistar Mid
+        ExoticBuild {
+            champion_id: 12,
+            champion_name: "Alistar",
+            title: "AP Burst Alistar Mid",
+            archetype: "AP Burst",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Full AP W-Q knockup burst with Lich Bane weave and Electrocute one-shots on squishies.",
+            runes: exotic_rune_electrocute_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3118, 3100, 4645],
+            late_ids: [3089, 3135, 3157],
+            skill_order: ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"],
+            skill_max: ["Q", "W", "E"],
+        },
+        // 2. Alistar (12) - AP Rocketbelt Support Alistar
+        ExoticBuild {
+            champion_id: 12,
+            champion_name: "Alistar",
+            title: "AP Rocketbelt Support Alistar",
+            archetype: "AP Engage",
+            role: Role.Support,
+            source: src.clone(),
+            summary: "High-tempo Hextech Rocketbelt engage support trading tankiness for surprise burst picks.",
+            runes: exotic_rune_electrocute_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [3865, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3152, 4646, 3157],
+            late_ids: [4645, 3102, 3165],
+            skill_order: ["W", "Q", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"],
+            skill_max: ["Q", "W", "E"],
+        },
+        // 3. Ezreal (81) - Full AP One-Shot Ezreal Mid
+        ExoticBuild {
+            champion_id: 81,
+            champion_name: "Ezreal",
+            title: "Full AP One-Shot Ezreal Mid",
+            archetype: "AP Artillery",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "W-E-R AP ratio nukes with Malignance ult haste, Luden's pop, and Shadowflame execute.",
+            runes: exotic_rune_first_strike_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3118, 6655, 4645],
+            late_ids: [3089, 3100, 3135],
+            skill_order: ["Q", "E", "W", "W", "W", "R", "W", "E", "W", "E", "R", "E", "E", "Q", "Q"],
+            skill_max: ["W", "E", "Q"],
+        },
+        // 4. Malphite (54) - Full AP Assassin Malphite Mid
+        ExoticBuild {
+            champion_id: 54,
+            champion_name: "Malphite",
+            title: "Full AP Assassin Malphite Mid",
+            archetype: "AP One-Shot",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Unstoppable Force nuclear assassin: Q poke until lethal, then R-E-Q deletes backline carries.",
+            runes: exotic_rune_electrocute_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3118, 4646, 4645],
+            late_ids: [3089, 3135, 3157],
+            skill_order: ["Q", "E", "W", "Q", "Q", "R", "Q", "E", "Q", "E", "R", "E", "E", "W", "W"],
+            skill_max: ["Q", "E", "W"],
+        },
+        // 5. Twitch (29) - AP Poison Burst Twitch Mid/Sup
+        ExoticBuild {
+            champion_id: 29,
+            champion_name: "Twitch",
+            title: "AP Poison Burst Twitch Mid/Sup",
+            archetype: "AP DOT Burst",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Stealth roams with Nashor's AP venom stacks and massive Rabadon's-scaled Contaminate (E) executes.",
+            runes: exotic_rune_hob_precision(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3158,
+            core_ids: [3115, 3089, 4645],
+            late_ids: [3157, 3102, 3135],
+            skill_order: ["E", "W", "Q", "E", "E", "R", "E", "Q", "E", "Q", "R", "Q", "Q", "W", "W"],
+            skill_max: ["E", "Q", "W"],
+        },
+        // 6. Kai'Sa (145) - AP Artillery W-Snipe Kai'Sa Mid
+        ExoticBuild {
+            champion_id: 145,
+            champion_name: "Kai'Sa",
+            title: "AP Artillery W-Snipe Kai'Sa Mid",
+            archetype: "AP Poke",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Fast Manamune Q-evolve into Luden's + Horizon Focus W-evolve for long-range Void Seeker artillery.",
+            runes: exotic_rune_first_strike_sorcery(),
+            spell_ids: [4, 12],
+            starter_ids: [3070, 2003, 2003],
+            boots_id: 3158,
+            core_ids: [3004, 6655, 4628],
+            late_ids: [3137, 3089, 4645],
+            skill_order: ["Q", "W", "E", "Q", "Q", "R", "W", "W", "W", "W", "R", "Q", "Q", "E", "E"],
+            skill_max: ["W", "Q", "E"],
+        },
+        // 7. Shyvana (102) - Full AP Fireball Shyvana
+        ExoticBuild {
+            champion_id: 102,
+            champion_name: "Shyvana",
+            title: "Full AP Fireball Shyvana",
+            archetype: "AP Artillery",
+            role: Role.Jungle,
+            source: src.clone(),
+            summary: "Dragon-form E artillery bomber stacking Shojin haste into Liandry's and Rabadon's burn nukes.",
+            runes: exotic_rune_dark_harvest_sorcery(),
+            spell_ids: [4, 6],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3161, 6653, 4645],
+            late_ids: [3089, 3137, 3157],
+            skill_order: ["E", "W", "Q", "E", "E", "R", "E", "W", "E", "W", "R", "W", "W", "Q", "Q"],
+            skill_max: ["E", "W", "Q"],
+        },
+        // 8. Sion (14) - Lethality One-Shot Sion
+        ExoticBuild {
+            champion_id: 14,
+            champion_name: "Sion",
+            title: "Lethality One-Shot Sion",
+            archetype: "AD Lethality",
+            role: Role.Top,
+            source: src.clone(),
+            summary: "Bush-cheese Q nukes and Youmuu's + Opportunity ult slams that erase towers and isolated carries.",
+            runes: exotic_rune_phase_rush_domination(),
+            spell_ids: [4, 12],
+            starter_ids: [1055, 2003],
+            boots_id: 3158,
+            core_ids: [3142, 6701, 6696],
+            late_ids: [3036, 3814, 6676],
+            skill_order: ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"],
+            skill_max: ["Q", "W", "E"],
+        },
+        // 9. Miss Fortune (21) - AP Burn Support/Mid Miss Fortune
+        ExoticBuild {
+            champion_id: 21,
+            champion_name: "Miss Fortune",
+            title: "AP Burn Support/Mid Miss Fortune",
+            archetype: "AP DOT Poke",
+            role: Role.Support,
+            source: src.clone(),
+            summary: "Uncounterable E (Make It Rain) slow zone applying Blackfire Torch, Liandry's, and Comet burn.",
+            runes: exotic_rune_comet_inspiration(),
+            spell_ids: [4, 14],
+            starter_ids: [3865, 2003, 2003],
+            boots_id: 3158,
+            core_ids: [2503, 6653, 3165],
+            late_ids: [4628, 3118, 3137],
+            skill_order: ["E", "Q", "W", "E", "E", "R", "E", "W", "E", "W", "R", "W", "W", "Q", "Q"],
+            skill_max: ["E", "W", "Q"],
+        },
+        // 10. Nasus (75) - E-Max AP Burn Nasus Mid
+        ExoticBuild {
+            champion_id: 75,
+            champion_name: "Nasus",
+            title: "E-Max AP Burn Nasus Mid",
+            archetype: "AP Lane Bully",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Instant-cast Spirit Fire waveclear and armor shred poking out mages before they can scale.",
+            runes: exotic_rune_aery_domination(),
+            spell_ids: [4, 12],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [2503, 6653, 3165],
+            late_ids: [3157, 3137, 3102],
+            skill_order: ["E", "Q", "W", "E", "E", "R", "E", "W", "E", "W", "R", "W", "W", "Q", "Q"],
+            skill_max: ["E", "W", "Q"],
+        },
+        // 11. Blitzcrank (53) - AP Burst Mid Blitzcrank
+        ExoticBuild {
+            champion_id: 53,
+            champion_name: "Blitzcrank",
+            title: "AP Burst Mid Blitzcrank",
+            archetype: "AP Assassin",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "100%+ AP ratios on Q and R turn every landed hook into an immediate Malignance + Lich Bane delete.",
+            runes: exotic_rune_electrocute_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [3118, 4646, 3100],
+            late_ids: [4645, 3089, 3135],
+            skill_order: ["Q", "E", "W", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"],
+            skill_max: ["Q", "W", "E"],
+        },
+        // 12. Ahri (103) - AD On-Hit Crit Ahri
+        ExoticBuild {
+            champion_id: 103,
+            champion_name: "Ahri",
+            title: "AD On-Hit Crit Ahri",
+            archetype: "AD Crit DPS",
+            role: Role.Adc,
+            source: src.clone(),
+            summary: "Self-peeling hyper-mobile marksman using Charm picks and 3-dash R kiting with Kraken + Crit.",
+            runes: exotic_rune_pta_domination(),
+            spell_ids: [4, 6],
+            starter_ids: [1055, 2003],
+            boots_id: 3006,
+            core_ids: [6672, 3046, 3031],
+            late_ids: [3036, 3072, 3094],
+            skill_order: ["W", "E", "Q", "W", "W", "R", "W", "Q", "W", "Q", "R", "Q", "Q", "E", "E"],
+            skill_max: ["W", "Q", "E"],
+        },
+        // 13. Lucian (236) - AP W-Poke Mid Lucian
+        ExoticBuild {
+            champion_id: 236,
+            champion_name: "Lucian",
+            title: "AP W-Poke Mid Lucian",
+            archetype: "AP Poke Burst",
+            role: Role.Mid,
+            source: src.clone(),
+            summary: "Huge-hitbox Ardent Blaze (W) poke and AP-scaled Culling barrage with Luden's + Malignance.",
+            runes: exotic_rune_first_strike_sorcery(),
+            spell_ids: [4, 14],
+            starter_ids: [1056, 2003, 2003],
+            boots_id: 3020,
+            core_ids: [6655, 3118, 4645],
+            late_ids: [3089, 3135, 3100],
+            skill_order: ["W", "Q", "E", "W", "W", "R", "W", "E", "W", "E", "R", "E", "E", "Q", "Q"],
+            skill_max: ["W", "E", "Q"],
+        },
+        // 14. Thresh (412) - Crit One-Tap Top Thresh
+        ExoticBuild {
+            champion_id: 412,
+            champion_name: "Thresh",
+            title: "Crit One-Tap Top Thresh",
+            archetype: "AD Crit Burst",
+            role: Role.Top,
+            source: src.clone(),
+            summary: "Soul-fed Flay passive empowered auto attacks stacked with RFC range, IE crit, and Collector burst.",
+            runes: exotic_rune_hob_precision(),
+            spell_ids: [4, 14],
+            starter_ids: [1055, 2003],
+            boots_id: 3006,
+            core_ids: [3094, 6676, 3031],
+            late_ids: [3036, 3072, 3046],
+            skill_order: ["E", "Q", "W", "E", "E", "R", "E", "Q", "E", "Q", "R", "Q", "Q", "W", "W"],
+            skill_max: ["E", "Q", "W"],
+        },
+    ]
+}
+
+fn exotic_clone_build(b: ExoticBuild) -> ExoticBuild {
+    ExoticBuild {
+        champion_id: b.champion_id,
+        champion_name: b.champion_name.clone(),
+        title: b.title.clone(),
+        archetype: b.archetype.clone(),
+        role: b.role,
+        source: b.source.clone(),
+        summary: b.summary.clone(),
+        runes: exotic_clone_rune_build(b.runes),
+        spell_ids: exotic_clone_u64_vec(b.spell_ids.view_of()),
+        starter_ids: exotic_clone_u64_vec(b.starter_ids.view_of()),
+        boots_id: b.boots_id,
+        core_ids: exotic_clone_u64_vec(b.core_ids.view_of()),
+        late_ids: exotic_clone_u64_vec(b.late_ids.view_of()),
+        skill_order: exotic_clone_str_vec(b.skill_order.view_of()),
+        skill_max: exotic_clone_str_vec(b.skill_max.view_of()),
+    }
+}
+
+pub fn curated_exotic_builds_for_champ(champ_id: u64) -> Vec<ExoticBuild> {
+    let out: Vec<ExoticBuild> = []
+    for b in exotic_all_curated() {
+        if b.champion_id == champ_id {
+            out.push(exotic_clone_build(b))
+        }
+    }
+    out
+}
+
+pub fn all_featured_exotic_builds() -> Vec<ExoticBuild> {
+    exotic_all_curated()
+}
+
+pub fn pick_alt_role(main_role: Role) -> Role {
+    match main_role {
+        Role.Support => Role.Mid,
+        Role.Adc => Role.Mid,
+        Role.Top => Role.Mid,
+        Role.Mid => Role.Top,
+        Role.Jungle => Role.Top,
+    }
+}
+
+pub fn fetch_alt_role_exotic_build(
+    patch: str,
+    champ_id: u64,
+    main_role: Role,
+    tier: RankTier,
+    cat: StaticCatalog,
+) -> Option<ExoticBuild> needs { HttpTransport } {
+    if champ_id == 0 {
+        return .None
+    }
+    let alt = pick_alt_role(main_role)
+    let ov_opt: Option<ChampOverview> = try {
+        .Some(fetch_champion_overview(patch, champ_id, alt, tier)?)
+    } catch {
+        HttpError { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ov) = ov_opt else { return .None }
+    if ov.stats.play < 50 {
+        return .None
+    }
+
+    let name = champ_name(cat, champ_id)
+    let runes = match select_best_rune_build(ov.stats.rune_builds.view_of(), false) {
+        .Some(rb) => exotic_clone_rune_build(rb),
+        .None => exotic_rune_electrocute_sorcery(),
+    }
+
+    let spell_ids: Vec<u64> = if !ov.stats.spell_builds.is_empty() {
+        exotic_clone_u64_vec(ov.stats.spell_builds[0].spell_ids.view_of())
+    } else {
+        [4, 14]
+    }
+    let starter_ids: Vec<u64> = if !ov.stats.starting_items.is_empty() {
+        exotic_clone_u64_vec(ov.stats.starting_items[0].item_ids.view_of())
+    } else {
+        []
+    }
+    let boots_id: u64 = if !ov.stats.boots.is_empty() && !ov.stats.boots[0].item_ids.is_empty() {
+        ov.stats.boots[0].item_ids[0]
+    } else {
+        0
+    }
+    let core_ids: Vec<u64> = if !ov.stats.core_items.is_empty() {
+        exotic_clone_u64_vec(ov.stats.core_items[0].item_ids.view_of())
+    } else {
+        []
+    }
+    let late_ids: Vec<u64> = []
+    for li in ov.stats.last_items {
+        for id in li.item_ids {
+            if !late_ids.contains(id) && !core_ids.contains(id) {
+                late_ids.push(id)
+                if late_ids.len() >= 3 {
+                    break
+                }
+            }
+        }
+        if late_ids.len() >= 3 {
+            break
+        }
+    }
+
+    let skill_max: Vec<str> = if !ov.stats.skill_max_orders.is_empty() {
+        exotic_clone_str_vec(ov.stats.skill_max_orders[0].order.view_of())
+    } else {
+        []
+    }
+    let skill_order: Vec<str> = if !ov.stats.skill_orders.is_empty() {
+        exotic_clone_str_vec(ov.stats.skill_orders[0].order.view_of())
+    } else {
+        exotic_build_skill_order_from_max(skill_max.view_of())
+    }
+
+    let wr = format_pct(ov.stats.win_rate)
+    let summary = "Live OP.GG ${tier.display_name()} off-role stats in ${alt.display_name()}: $wr WR across ${ov.stats.play} games."
+
+    .Some(ExoticBuild {
+        champion_id: champ_id,
+        champion_name: name.clone(),
+        title: "Off-Role $name ${alt.display_name()}",
+        archetype: "Off-Role Meta",
+        role: alt,
+        source: "OP.GG Off-Role (${alt.display_name()})",
+        summary: summary,
+        runes: runes,
+        spell_ids: spell_ids,
+        starter_ids: starter_ids,
+        boots_id: boots_id,
+        core_ids: core_ids,
+        late_ids: late_ids,
+        skill_order: skill_order,
+        skill_max: skill_max,
+    })
+}

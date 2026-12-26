@@ -1,0 +1,1243 @@
+namespace lolalolxd
+
+// Real-time pure-Blood 3D software-projected / GPU-rasterized engine.
+// Uses math.Vec3 + ui.canvas.Ctx.tri (Gouraud-shaded triangles) + Drift GPU strokes.
+// Stays well inside ui.canvas.Ctx caps (128 tris / 256 strokes per canvas).
+
+pub const PI_F32: f32 = 3.14159265
+pub const TAU_F32: f32 = 6.28318530
+
+pub fn wrap_rad(a: f32) -> f32 {
+    let k = (a / TAU_F32).to_i64()
+    let r = a - k.to_f32() * TAU_F32
+    if r > PI_F32 {
+        r - TAU_F32
+    } else if r < -PI_F32 {
+        r + TAU_F32
+    } else {
+        r
+    }
+}
+
+pub fn sin_f32(angle: f32) -> f32 {
+    let x = wrap_rad(angle)
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    // Accurate 9th-order Taylor on [-PI, PI] (error < 0.0002 at poles when folded)
+    if x > 1.5707963 {
+        let f = PI_F32 - x
+        let f2 = f * f
+        return f * (1.0 - f2 * (0.16666667 - f2 * (0.008333333 - f2 * 0.0001984127)))
+    }
+    if x < -1.5707963 {
+        let f = -PI_F32 - x
+        let f2 = f * f
+        return f * (1.0 - f2 * (0.16666667 - f2 * (0.008333333 - f2 * 0.0001984127)))
+    }
+    x - x3 * 0.16666667 + x5 * 0.008333333 - x7 * 0.0001984127 + x9 * 0.0000027557
+}
+
+pub fn cos_f32(angle: f32) -> f32 {
+    sin_f32(angle + 1.5707963)
+}
+
+pub fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0..6 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+pub fn clamp01_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn rot_x(p: math.Vec3, a: f32) -> math.Vec3 {
+    let c = cos_f32(a)
+    let s = sin_f32(a)
+    math.Vec3 { x: p.x, y: p.y * c - p.z * s, z: p.y * s + p.z * c }
+}
+
+pub fn rot_y(p: math.Vec3, a: f32) -> math.Vec3 {
+    let c = cos_f32(a)
+    let s = sin_f32(a)
+    math.Vec3 { x: p.x * c + p.z * s, y: p.y, z: -p.x * s + p.z * c }
+}
+
+pub fn rot_z(p: math.Vec3, a: f32) -> math.Vec3 {
+    let c = cos_f32(a)
+    let s = sin_f32(a)
+    math.Vec3 { x: p.x * c - p.y * s, y: p.x * s + p.y * c, z: p.z }
+}
+
+pub fn rot_xyz(p: math.Vec3, rx: f32, ry: f32, rz: f32) -> math.Vec3 {
+    rot_z(rot_y(rot_x(p, rx), ry), rz)
+}
+
+pub fn project_3d(p: math.Vec3, cx: f32, cy: f32, fov: f32, cam_z: f32) -> (ui.canvas.Pt, f32) {
+    let dz = cam_z - p.z
+    let safe_z = if dz < 0.4 { 0.4 } else { dz }
+    let inv = fov / safe_z
+    (ui.canvas.Pt { x: cx + p.x * inv, y: cy - p.y * inv }, safe_z)
+}
+
+fn norm_vec3(v: math.Vec3) -> math.Vec3 {
+    let ls = v.x * v.x + v.y * v.y + v.z * v.z
+    let l = sqrt_f32(ls)
+    if l < 0.0001 {
+        math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        math.Vec3 { x: v.x / l, y: v.y / l, z: v.z / l }
+    }
+}
+
+fn sub_v3(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn cross_v3(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    math.Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+fn dot_v3(a: math.Vec3, b: math.Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn shade_facet(n: math.Vec3, base: ui.Color, rim: ui.Color, bright: ui.Color) -> ui.Color {
+    let key_dir = norm_vec3(math.Vec3 { x: -0.45, y: 0.72, z: 0.52 })
+    let rim_dir = norm_vec3(math.Vec3 { x: 0.75, y: -0.25, z: -0.60 })
+    let view_dir = math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+    let ndl = clamp01_f32(dot_v3(n, key_dir))
+    let rim_t = clamp01_f32(dot_v3(n, rim_dir)) * 0.48
+
+    // Blinn-Phong specular glint
+    let h = norm_vec3(math.Vec3 { x: key_dir.x + view_dir.x, y: key_dir.y + view_dir.y, z: key_dir.z + view_dir.z })
+    let ndh = clamp01_f32(dot_v3(n, h))
+    let s2 = ndh * ndh
+    let s4 = s2 * s2
+    let spec = s4 * s4 * 0.85
+
+    let amb = ui.Color.srgb(26, 6, 10, 1.0)
+    let lit = ui.Color.mix_srgb(amb, base, 0.24 + ndl * 0.76)
+    let rimmed = ui.Color.mix_srgb(lit, rim, rim_t)
+    ui.Color.mix_srgb(rimmed, bright, spec)
+}
+
+@derive(Copy)
+struct TriFace {
+    a: ui.canvas.Pt
+    b: ui.canvas.Pt
+    c: ui.canvas.Pt
+    z: f32
+    ca: ui.Color
+    cb: ui.Color
+    cc: ui.Color
+}
+
+fn push_3d_ring(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    fov: f32,
+    cam_z: f32,
+    radius: f32,
+    segs: u64,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    col: ui.Color,
+    width: f32,
+    back_only: bool,
+) {
+    let step = TAU_F32 / segs.to_f32()
+    for i in 0..segs {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1).to_f32() * step
+        let p0 = rot_xyz(math.Vec3 { x: cos_f32(a0) * radius, y: sin_f32(a0) * radius, z: 0.0 }, rx, ry, rz)
+        let p1 = rot_xyz(math.Vec3 { x: cos_f32(a1) * radius, y: sin_f32(a1) * radius, z: 0.0 }, rx, ry, rz)
+        let z_mid = (p0.z + p1.z) * 0.5
+        if back_only && z_mid > 0.0 {
+            continue
+        }
+        if !back_only && z_mid <= 0.0 {
+            continue
+        }
+        let (s0, _) = project_3d(p0, cx, cy, fov, cam_z)
+        let (s1, _) = project_3d(p1, cx, cy, fov, cam_z)
+        let depth_alpha = clamp01_f32(0.32 + (z_mid + radius) / (2.0 * radius) * 0.68)
+        c.line(
+            s0,
+            s1,
+            ui.canvas.StrokeStyle {
+                width: width * (0.72 + depth_alpha * 0.42),
+                ink: col.with_alpha(col.a * depth_alpha),
+                caps: ui.CAP_ROUND,
+            },
+        )
+    }
+}
+
+fn emit_sorted_octahedron(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    fov: f32,
+    cam_z: f32,
+    scale_x: f32,
+    scale_y: f32,
+    scale_z: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    base_col: ui.Color,
+    rim_col: ui.Color,
+    spec_col: ui.Color,
+    edge_col: ui.Color,
+) {
+    // 6 octahedron vertices
+    let raw: [math.Vec3; 6] = [
+        math.Vec3 { x: 0.0, y: scale_y, z: 0.0 },
+        math.Vec3 { x: scale_x, y: 0.0, z: 0.0 },
+        math.Vec3 { x: 0.0, y: 0.0, z: scale_z },
+        math.Vec3 { x: -scale_x, y: 0.0, z: 0.0 },
+        math.Vec3 { x: 0.0, y: 0.0, z: -scale_z },
+        math.Vec3 { x: 0.0, y: -scale_y, z: 0.0 },
+    ]
+    let tv: [math.Vec3; 6] = [
+        rot_xyz(raw[0], rx, ry, rz),
+        rot_xyz(raw[1], rx, ry, rz),
+        rot_xyz(raw[2], rx, ry, rz),
+        rot_xyz(raw[3], rx, ry, rz),
+        rot_xyz(raw[4], rx, ry, rz),
+        rot_xyz(raw[5], rx, ry, rz),
+    ]
+    let fi: [(u64, u64, u64); 8] = [
+        (0, 2, 1), (0, 3, 2), (0, 4, 3), (0, 1, 4),
+        (5, 1, 2), (5, 2, 3), (5, 3, 4), (5, 4, 1),
+    ]
+
+    let faces: Vec<TriFace> = []
+    for k in 0..8 {
+        let (ia, ib, ic) = fi[k]
+        let va = tv[ia]
+        let vb = tv[ib]
+        let vc = tv[ic]
+        let n = norm_vec3(cross_v3(sub_v3(vb, va), sub_v3(vc, va)))
+        // Backface cull relative to camera looking down -Z
+        if n.z <= -0.08 {
+            continue
+        }
+        let col = shade_facet(n, base_col, rim_col, spec_col)
+        let col_top = ui.Color.mix_srgb(col, spec_col, 0.22)
+        let col_bot = ui.Color.mix_srgb(col, ui.Color.srgb(16, 4, 8, 1.0), 0.24)
+        let (pa, _) = project_3d(va, cx, cy, fov, cam_z)
+        let (pb, _) = project_3d(vb, cx, cy, fov, cam_z)
+        let (pc, _) = project_3d(vc, cx, cy, fov, cam_z)
+        let zm = (va.z + vb.z + vc.z) * 0.333333
+        let is_upper = ia == 0
+        faces.push(TriFace {
+            a: pa, b: pb, c: pc, z: zm,
+            ca: if is_upper { col_top } else { col_bot },
+            cb: col,
+            cc: col,
+        })
+    }
+
+    // Painter's sort back-to-front
+    faces.sort_by() { x, y =>
+        if x.z < y.z { Ordering.Less } else if x.z > y.z { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    for f in faces {
+        c.tri(f.a, f.b, f.c, f.ca, f.cb, f.cc, 0u32)
+        let est = ui.canvas.StrokeStyle { width: 1.0, ink: edge_col, caps: ui.CAP_ROUND }
+        c.line(f.a, f.b, est)
+        c.line(f.b, f.c, est)
+        c.line(f.c, f.a, est)
+    }
+}
+
+fn paint_relic_frame(
+    mut c: ui.canvas.Ctx,
+    size: f32,
+    t_sec: f32,
+    surge: f32,
+    ruby_base: ui.Color,
+    gold_col: ui.Color,
+) {
+    let cx = size * 0.5
+    let cy = size * 0.5
+    let fov = size * 1.45
+    let cam_z: f32 = 3.8
+    let boost = 1.0 + surge * 2.6
+
+    // Outer ambient glow halo
+    let halo_r = size * (0.31 + surge * 0.09)
+    c.arc(
+        ui.canvas.Pt { x: cx, y: cy },
+        halo_r,
+        0.0,
+        TAU_F32,
+        ui.canvas.StrokeStyle {
+            width: size * 0.09,
+            ink: ruby_base.with_alpha(0.11 + surge * 0.14),
+            caps: ui.CAP_ROUND,
+        },
+    )
+
+    let ry1 = t_sec * 0.72 * boost
+    let rx1 = 0.55 + sin_f32(t_sec * 0.5) * 0.22
+    let ry2 = -t_sec * 0.54 * boost
+    let rz2 = 0.92 + cos_f32(t_sec * 0.4) * 0.18
+    let ring_r = 1.02 + surge * 0.14
+
+    // Back halves of gyroscopic antique-gold rings
+    push_3d_ring(mut c, cx, cy, fov, cam_z, ring_r, 20, rx1, ry1, 0.25, gold_col.with_alpha(0.85), 1.35, true)
+    push_3d_ring(mut c, cx, cy, fov, cam_z, ring_r * 1.18, 20, 1.08, ry2, rz2, ui.Color.srgb(237, 230, 223, 0.42), 1.0, true)
+
+    // Back orbiting micro-shards
+    for si in 0..4 {
+        let ang = t_sec * 1.15 * boost + si.to_f32() * 1.5707963
+        let sp = rot_xyz(math.Vec3 { x: cos_f32(ang) * 1.32, y: sin_f32(ang * 2.0) * 0.24, z: sin_f32(ang) * 1.32 }, 0.28, 0.0, 0.0)
+        if sp.z <= 0.0 {
+            let (pt, _) = project_3d(sp, cx, cy, fov, cam_z)
+            let d = 2.6 + surge * 1.4
+            let a = ui.canvas.Pt { x: pt.x, y: pt.y - d }
+            let b = ui.canvas.Pt { x: pt.x + d * 0.7, y: pt.y }
+            let p = ui.canvas.Pt { x: pt.x, y: pt.y + d }
+            let l = ui.canvas.Pt { x: pt.x - d * 0.7, y: pt.y }
+            c.tri_solid(a, b, l, gold_col.with_alpha(0.55), 0u32)
+            c.tri_solid(p, l, b, gold_col.with_alpha(0.35), 0u32)
+        }
+    }
+
+    // Center 3D faceted Blood-Ruby Octahedron
+    emit_sorted_octahedron(
+        mut c,
+        cx,
+        cy,
+        fov,
+        cam_z,
+        0.56,
+        0.84,
+        0.56,
+        0.22 + sin_f32(t_sec * 0.65) * 0.14,
+        t_sec * 1.05 * boost,
+        0.08,
+        ruby_base,
+        ui.Color.srgb(255, 110, 120, 1.0),
+        ui.Color.srgb(255, 226, 200, 1.0),
+        gold_col.with_alpha(0.55),
+    )
+
+    // Front halves of gyroscopic antique-gold rings
+    push_3d_ring(mut c, cx, cy, fov, cam_z, ring_r, 20, rx1, ry1, 0.25, gold_col.with_alpha(0.95), 1.5, false)
+    push_3d_ring(mut c, cx, cy, fov, cam_z, ring_r * 1.18, 20, 1.08, ry2, rz2, ui.Color.srgb(237, 230, 223, 0.52), 1.05, false)
+
+    // Front orbiting micro-shards
+    for si in 0..4 {
+        let ang = t_sec * 1.15 * boost + si.to_f32() * 1.5707963
+        let sp = rot_xyz(math.Vec3 { x: cos_f32(ang) * 1.32, y: sin_f32(ang * 2.0) * 0.24, z: sin_f32(ang) * 1.32 }, 0.28, 0.0, 0.0)
+        if sp.z > 0.0 {
+            let (pt, _) = project_3d(sp, cx, cy, fov, cam_z)
+            let d = 3.2 + surge * 1.6
+            let a = ui.canvas.Pt { x: pt.x, y: pt.y - d }
+            let b = ui.canvas.Pt { x: pt.x + d * 0.72, y: pt.y }
+            let p = ui.canvas.Pt { x: pt.x, y: pt.y + d }
+            let l = ui.canvas.Pt { x: pt.x - d * 0.72, y: pt.y }
+            c.tri_solid(a, b, l, ui.Color.srgb(232, 201, 127, 0.95), 0u32)
+            c.tri_solid(p, l, b, gold_col.with_alpha(0.75), 0u32)
+        }
+    }
+
+    // Shockwave burst ring during Rune Import / Swap surge
+    if surge > 0.02 {
+        let sr = size * (0.28 + (1.0 - surge) * 0.22)
+        c.arc(
+            ui.canvas.Pt { x: cx, y: cy },
+            sr,
+            0.0,
+            TAU_F32,
+            ui.canvas.StrokeStyle {
+                width: 2.0 + surge * 2.0,
+                ink: ui.Color.srgb(232, 201, 127, surge * 0.85),
+                caps: ui.CAP_ROUND,
+            },
+        )
+    }
+}
+
+pub fn draw_3d_blood_relic<M>(
+    mut v: ui.View<M>,
+    key: str,
+    size: f32,
+    animated: bool,
+    surge: f32,
+) {
+    let ruby = ui.Color.srgb(217, 30, 42, 1.0)
+    let gold = ui.Color.srgb(212, 174, 96, 1.0)
+    let smooth_surge = v.spring("relic_surge_$key", clamp01_f32(surge), ui.motion.SETTLE)
+    if animated {
+        v.canvas(key, ui.Size { w: size, h: size }) { mut c, t =>
+            let sec = (t.seconds() % 1000.0).to_f32()
+            paint_relic_frame(mut c, size, sec, smooth_surge, ruby, gold)
+        }
+    } else {
+        v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+            paint_relic_frame(mut c, size, 0.85, smooth_surge, ruby, gold)
+        }
+    }
+    v.decorative()
+}
+
+fn paint_matchup_arena(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    win_rate: f64,
+    t_sec: f32,
+) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let wr_f = clamp01_f32(win_rate.to_f32())
+    let fav = wr_f >= 0.50
+    let accent = if wr_f >= 0.525 {
+        ui.Color.srgb(56, 201, 143, 1.0)
+    } else if wr_f >= 0.50 {
+        ui.Color.srgb(84, 210, 153, 1.0)
+    } else if wr_f >= 0.48 {
+        ui.Color.srgb(232, 177, 67, 1.0)
+    } else {
+        ui.Color.srgb(239, 84, 94, 1.0)
+    }
+    let gold = ui.Color.srgb(201, 164, 92, 1.0)
+
+    // 3D perspective tactical grid floor
+    let fov: f32 = 220.0
+    let cam_z: f32 = 3.2
+    let grid_y: f32 = -0.95
+    let grid_col = ui.Color.srgb(201, 164, 92, 0.16)
+    for gi in 0..7 {
+        let off = (gi.to_f32() - 3.0) * 0.68
+        let (a0, _) = project_3d(math.Vec3 { x: off, y: grid_y, z: -2.4 }, cx, cy, fov, cam_z)
+        let (a1, _) = project_3d(math.Vec3 { x: off, y: grid_y, z: 1.6 }, cx, cy, fov, cam_z)
+        c.line(a0, a1, ui.canvas.StrokeStyle { width: 1.0, ink: grid_col, caps: ui.CAP_ROUND })
+    }
+    for gz in 0..5 {
+        let zv = -2.2 + gz.to_f32() * 0.9
+        let (b0, _) = project_3d(math.Vec3 { x: -2.2, y: grid_y, z: zv }, cx, cy, fov, cam_z)
+        let (b1, _) = project_3d(math.Vec3 { x: 2.2, y: grid_y, z: zv }, cx, cy, fov, cam_z)
+        let fade = 0.08 + (gz.to_f32() / 5.0) * 0.16
+        c.line(b0, b1, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(237, 230, 223, fade), caps: ui.CAP_ROUND })
+    }
+
+    // Center 3D advantage crystal floating behind the WR ring
+    let tilt = if fav { -0.22 } else { 0.22 }
+    emit_sorted_octahedron(
+        mut c,
+        cx,
+        cy - 6.0,
+        118.0,
+        3.6,
+        0.52,
+        0.78,
+        0.52,
+        0.24 + sin_f32(t_sec * 0.8) * 0.12,
+        t_sec * 0.85,
+        tilt,
+        accent,
+        gold,
+        ui.Color.srgb(245, 240, 232, 1.0),
+        gold.with_alpha(0.45),
+    )
+
+    // Circular Win Rate Arc Gauge
+    let r = if h < w { h * 0.36 } else { w * 0.36 }
+    let center = ui.canvas.Pt { x: cx, y: cy - 6.0 }
+    let a0: f32 = -1.5707963
+    let a1: f32 = 4.7123890
+    c.arc(center, r, a0, a1, ui.canvas.StrokeStyle { width: 5.5, ink: ui.Color.srgb(237, 230, 223, 0.13), caps: ui.CAP_ROUND })
+    c.ring(center, r, a0, a1, wr_f, ui.canvas.StrokeStyle { width: 6.0, ink: accent, caps: ui.CAP_ROUND })
+    // Subtle outer ticks
+    c.arc(center, r + 8.0, a0, a1, ui.canvas.StrokeStyle { width: 1.0, ink: gold.with_alpha(0.28), caps: ui.CAP_ROUND })
+}
+
+pub fn draw_3d_matchup_arena<M>(
+    mut v: ui.View<M>,
+    key: str,
+    w: f32,
+    h: f32,
+    win_rate: f64,
+    animated: bool,
+) {
+    if animated {
+        v.canvas(key, ui.Size { w: w, h: h }) { mut c, t =>
+            let sec = (t.seconds() % 1000.0).to_f32()
+            paint_matchup_arena(mut c, w, h, win_rate, sec)
+        }
+    } else {
+        v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+            paint_matchup_arena(mut c, w, h, win_rate, 0.65)
+        }
+    }
+    v.decorative()
+}
+
+// Smooth multi-stop per-vertex alpha obsidian vignette over full-bleed splash art.
+pub fn draw_splash_vignette<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, split_mode: bool) {
+    let chrome = ui.Color.srgb(13, 13, 17, 1.0)
+    let canvas = ui.Color.srgb(13, 13, 17, 1.0)
+    let clear = ui.Color.srgb(13, 13, 17, 0.0)
+    let left_solid = ui.Color.srgb(13, 13, 17, 0.94)
+    let mid_soft = ui.Color.srgb(13, 13, 17, 0.34)
+    let right_dim = ui.Color.srgb(13, 13, 17, 0.62)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let tl = ui.canvas.Pt { x: 0.0, y: 0.0 }
+        let bl = ui.canvas.Pt { x: 0.0, y: h }
+        let tr = ui.canvas.Pt { x: w, y: 0.0 }
+        let br = ui.canvas.Pt { x: w, y: h }
+
+        if split_mode {
+            let x1 = w * 0.28
+            let xm = w * 0.50
+            let x2 = w * 0.72
+            let mid_dark = ui.Color.srgb(13, 13, 17, 0.92)
+            let edge_top = ui.Color.srgb(13, 13, 17, 0.84)
+            let edge_bot = ui.Color.srgb(13, 13, 17, 0.92)
+            c.tri(tl, ui.canvas.Pt { x: x1, y: 0.0 }, bl, edge_top, clear, edge_bot, 0u32)
+            c.tri(ui.canvas.Pt { x: x1, y: 0.0 }, ui.canvas.Pt { x: x1, y: h }, bl, clear, clear, edge_bot, 0u32)
+            c.tri(ui.canvas.Pt { x: x1, y: 0.0 }, ui.canvas.Pt { x: xm, y: 0.0 }, ui.canvas.Pt { x: x1, y: h }, clear, mid_dark, clear, 0u32)
+            c.tri(ui.canvas.Pt { x: xm, y: 0.0 }, ui.canvas.Pt { x: xm, y: h }, ui.canvas.Pt { x: x1, y: h }, mid_dark, mid_dark, clear, 0u32)
+            c.tri(ui.canvas.Pt { x: xm, y: 0.0 }, ui.canvas.Pt { x: x2, y: 0.0 }, ui.canvas.Pt { x: xm, y: h }, mid_dark, clear, mid_dark, 0u32)
+            c.tri(ui.canvas.Pt { x: x2, y: 0.0 }, ui.canvas.Pt { x: x2, y: h }, ui.canvas.Pt { x: xm, y: h }, clear, clear, mid_dark, 0u32)
+            c.tri(ui.canvas.Pt { x: x2, y: 0.0 }, tr, ui.canvas.Pt { x: x2, y: h }, clear, edge_top, clear, 0u32)
+            c.tri(tr, br, ui.canvas.Pt { x: x2, y: h }, edge_top, edge_bot, clear, 0u32)
+        } else {
+            let x1 = w * 0.30
+            let x2 = w * 0.66
+            c.tri(tl, ui.canvas.Pt { x: x1, y: 0.0 }, bl, chrome, left_solid, chrome, 0u32)
+            c.tri(ui.canvas.Pt { x: x1, y: 0.0 }, ui.canvas.Pt { x: x1, y: h }, bl, left_solid, left_solid, chrome, 0u32)
+
+            c.tri(ui.canvas.Pt { x: x1, y: 0.0 }, ui.canvas.Pt { x: x2, y: 0.0 }, ui.canvas.Pt { x: x1, y: h }, left_solid, mid_soft, left_solid, 0u32)
+            c.tri(ui.canvas.Pt { x: x2, y: 0.0 }, ui.canvas.Pt { x: x2, y: h }, ui.canvas.Pt { x: x1, y: h }, mid_soft, mid_soft, left_solid, 0u32)
+
+            c.tri(ui.canvas.Pt { x: x2, y: 0.0 }, tr, ui.canvas.Pt { x: x2, y: h }, mid_soft, right_dim, mid_soft, 0u32)
+            c.tri(tr, br, ui.canvas.Pt { x: x2, y: h }, right_dim, right_dim, mid_soft, 0u32)
+        }
+
+        // Bottom ground fade into canvas (#0D0D11)
+        let by = h * 0.50
+        c.tri(ui.canvas.Pt { x: 0.0, y: by }, ui.canvas.Pt { x: w, y: by }, bl, clear, clear, canvas, 0u32)
+        c.tri(ui.canvas.Pt { x: w, y: by }, br, bl, clear, canvas, canvas, 0u32)
+    }
+    v.decorative()
+}
+
+fn paint_vein(
+    mut c: ui.canvas.Ctx,
+    a: ui.canvas.Pt,
+    b: ui.canvas.Pt,
+    base: ui.Color,
+    hi: ui.Color,
+    period_ns: u64,
+    animated: bool,
+    surge: f32,
+) {
+    let surge_col = ui.Color.srgb(255, 228, 172, 1.0)
+    let dy = (b.y - a.y) * 0.55
+    let c1 = ui.canvas.Pt { x: a.x, y: a.y + dy }
+    let c2 = ui.canvas.Pt { x: b.x, y: b.y - dy }
+    c.cubic_bezier(a, c1, c2, b, ui.canvas.StrokeStyle { width: 2.2 + surge * 1.4, ink: base, caps: ui.CAP_ROUND })
+    let glow = if surge > 0.1 { surge_col } else { hi }
+    if animated {
+        c.cubic_bezier(
+            a, c1, c2, b,
+            ui.canvas.StrokeStyle {
+                width: 2.4 + surge * 1.8,
+                ink: glow,
+                s0: 0.0,
+                s1: 0.28,
+                tail_feather_px: 14.0,
+                caps: ui.CAP_ROUND,
+                drift: ui.canvas.Drift.Slide { period_ns: period_ns },
+            },
+        )
+    }
+}
+
+// Living SVG-style GPU vascular blood-vein rail linking duo/premade teammates.
+pub fn draw_duo_vein_rail<M>(
+    mut v: ui.View<M>,
+    key: str,
+    w: f32,
+    h: f32,
+    row_h: f32,
+    row_gap: f32,
+    row_gids: [u64],
+    row_cols: [ui.Color],
+    animated: bool,
+) {
+    let pitch = row_h + row_gap
+    let n = row_gids.len()
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let seen_gids: Vec<u64> = []
+        let lane_idx: u64 = 0
+        for i in 0..n {
+            let gid = row_gids[i]
+            if gid == 0 || seen_gids.contains(gid) {
+                continue
+            }
+            seen_gids.push(gid)
+            let members: Vec<u64> = []
+            for j in i..n {
+                if row_gids[j] == gid {
+                    members.push(j)
+                }
+            }
+            if members.len() < 2 {
+                continue
+            }
+            let col = row_cols[i]
+            let base = col.with_alpha(0.55)
+            let hi = col.with_alpha(0.98)
+            let hot = ui.Color.srgb(255, 224, 232, 0.92)
+            let x_anchor = w
+            let x_spine = (w - 6.0 - lane_idx.to_f32() * 5.0).max(3.0)
+            let period_a = 1_350_000_000u64 + lane_idx * 280_000_000u64
+            let period_b = 2_050_000_000u64 + lane_idx * 320_000_000u64
+
+            for m in 0..(members.len() - 1) {
+                let r0 = members[m]
+                let r1 = members[m + 1]
+                let y0 = r0.to_f32() * pitch + row_h * 0.5
+                let y1 = r1.to_f32() * pitch + row_h * 0.5
+                let a = ui.canvas.Pt { x: x_anchor, y: y0 }
+                let b = ui.canvas.Pt { x: x_anchor, y: y1 }
+                let c1 = ui.canvas.Pt { x: x_spine, y: y0 }
+                let c2 = ui.canvas.Pt { x: x_spine, y: y1 }
+
+                // Base blood-vein tether
+                c.cubic_bezier(a, c1, c2, b, ui.canvas.StrokeStyle {
+                    width: 2.6,
+                    ink: base,
+                    caps: ui.CAP_ROUND,
+                })
+                if animated {
+                    // Primary fast crimson/group pulse flowing along the vein
+                    c.cubic_bezier(a, c1, c2, b, ui.canvas.StrokeStyle {
+                        width: 3.0,
+                        ink: hi,
+                        s0: 0.0,
+                        s1: 0.28,
+                        tail_feather_px: 14.0,
+                        caps: ui.CAP_ROUND,
+                        drift: ui.canvas.Drift.Slide { period_ns: period_a },
+                    })
+                    // Secondary bright hot-core pulse
+                    c.cubic_bezier(a, c1, c2, b, ui.canvas.StrokeStyle {
+                        width: 1.6,
+                        ink: hot,
+                        s0: 0.08,
+                        s1: 0.16,
+                        tail_feather_px: 8.0,
+                        caps: ui.CAP_ROUND,
+                        drift: ui.canvas.Drift.Slide { period_ns: period_b },
+                    })
+                }
+            }
+
+            // Crisp glowing anchor nodes tapping straight into each partner's row edge
+            for m in 0..members.len() {
+                let r = members[m]
+                let yr = r.to_f32() * pitch + row_h * 0.5
+                c.line(
+                    ui.canvas.Pt { x: x_anchor - 2.0, y: yr },
+                    ui.canvas.Pt { x: x_anchor, y: yr },
+                    ui.canvas.StrokeStyle { width: 7.0, ink: col.with_alpha(0.35), caps: ui.CAP_ROUND },
+                )
+                c.line(
+                    ui.canvas.Pt { x: x_anchor - 1.5, y: yr },
+                    ui.canvas.Pt { x: x_anchor, y: yr },
+                    ui.canvas.StrokeStyle { width: 3.6, ink: hi, caps: ui.CAP_ROUND },
+                )
+            }
+            lane_idx += 1
+        }
+    }
+    v.decorative()
+}
+
+// Living SVG-style GPU vascular rune conduits with exact orb center coordinates.
+pub fn draw_vascular_rune_conduits<M>(
+    mut v: ui.View<M>,
+    key: str,
+    w: f32,
+    h: f32,
+    px0: f32, px1: f32, px2: f32, px3: f32,
+    py0: f32, py1: f32, py2: f32, py3: f32,
+    sx0: f32, sy0: f32,
+    sx1: f32, sy1: f32,
+    animated: bool,
+    surge: f32,
+) {
+    let crimson = ui.Color.srgb(225, 45, 57, 0.55)
+    let crimson_hi = ui.Color.srgb(255, 84, 96, 0.96)
+    let gold = ui.Color.srgb(212, 175, 99, 0.50)
+    let gold_hi = ui.Color.srgb(246, 214, 132, 0.96)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        paint_vein(mut c, ui.canvas.Pt { x: px0, y: py0 }, ui.canvas.Pt { x: px1, y: py1 }, crimson, crimson_hi, 1_550_000_000u64, animated, surge)
+        paint_vein(mut c, ui.canvas.Pt { x: px1, y: py1 }, ui.canvas.Pt { x: px2, y: py2 }, crimson, crimson_hi, 1_750_000_000u64, animated, surge)
+        paint_vein(mut c, ui.canvas.Pt { x: px2, y: py2 }, ui.canvas.Pt { x: px3, y: py3 }, crimson, crimson_hi, 1_950_000_000u64, animated, surge)
+        paint_vein(mut c, ui.canvas.Pt { x: sx0, y: sy0 }, ui.canvas.Pt { x: sx1, y: sy1 }, gold, gold_hi, 2_100_000_000u64, animated, surge)
+    }
+    v.decorative()
+}
+
+// 45-degree diagonal hatched telemetry bar (spring animated).
+pub fn draw_hatch_bar<M>(
+    mut v: ui.View<M>,
+    key: str,
+    spring_name: str,
+    ratio_0_to_1: f64,
+    accent: ui.Color,
+    w: f32,
+    h: f32,
+) {
+    let target = clamp01_f32(ratio_0_to_1.to_f32())
+    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let track = ui.Color.srgb(237, 230, 223, 0.08)
+    let dark_stripe = ui.Color.srgb(9, 7, 8, 0.45)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let fill_w = w * anim
+        c.line(
+            ui.canvas.Pt { x: 0.0, y: h * 0.5 },
+            ui.canvas.Pt { x: w, y: h * 0.5 },
+            ui.canvas.StrokeStyle { width: h, ink: track },
+        )
+        if fill_w > 1.0 {
+            c.line(
+                ui.canvas.Pt { x: 0.0, y: h * 0.5 },
+                ui.canvas.Pt { x: fill_w, y: h * 0.5 },
+                ui.canvas.StrokeStyle { width: h, ink: accent },
+            )
+            // 45-degree dark hatches
+            let pitch: f32 = 6.5
+            let steps = ((fill_w + h) / pitch).to_u64()
+            let lim = if steps < 32 { steps } else { 32 }
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink: dark_stripe }
+            for i in 0..lim {
+                let x = i.to_f32() * pitch
+                c.line(
+                    ui.canvas.Pt { x: x, y: h },
+                    ui.canvas.Pt { x: x + h * 0.75, y: 0.0 },
+                    st,
+                )
+            }
+            // Crisp 1px end cap
+            c.line(
+                ui.canvas.Pt { x: fill_w, y: 0.0 },
+                ui.canvas.Pt { x: fill_w, y: h },
+                ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(245, 240, 234, 0.90) },
+            )
+        }
+    }
+    v.decorative()
+}
+
+pub fn draw_tug_hatch_bar<M>(
+    mut v: ui.View<M>,
+    key: str,
+    spring_name: str,
+    ratio_0_to_1: f64,
+    w: f32,
+    h: f32,
+) {
+    let target = clamp01_f32(ratio_0_to_1.to_f32())
+    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let left_col = ui.Color.srgb(56, 201, 143, 0.92)
+    let right_col = ui.Color.srgb(239, 84, 94, 0.55)
+    let dark_stripe = ui.Color.srgb(9, 7, 8, 0.38)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let split_x = w * anim
+        c.line(
+            ui.canvas.Pt { x: 0.0, y: h * 0.5 },
+            ui.canvas.Pt { x: w, y: h * 0.5 },
+            ui.canvas.StrokeStyle { width: h, ink: right_col },
+        )
+        if split_x > 1.0 {
+            c.line(
+                ui.canvas.Pt { x: 0.0, y: h * 0.5 },
+                ui.canvas.Pt { x: split_x, y: h * 0.5 },
+                ui.canvas.StrokeStyle { width: h, ink: left_col },
+            )
+        }
+        let pitch: f32 = 7.0
+        let steps = ((w + h) / pitch).to_u64()
+        let lim = if steps < 42 { steps } else { 42 }
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink: dark_stripe }
+        for i in 0..lim {
+            let x = i.to_f32() * pitch
+            c.line(ui.canvas.Pt { x: x, y: h }, ui.canvas.Pt { x: x + h * 0.7, y: 0.0 }, st)
+        }
+        // Center 50% marker
+        c.line(
+            ui.canvas.Pt { x: w * 0.5, y: 0.0 },
+            ui.canvas.Pt { x: w * 0.5, y: h },
+            ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(237, 230, 223, 0.85) },
+        )
+    }
+    v.decorative()
+}
+
+// Circular objective countdown progress ring for Live Match hero (Dragon / Baron / Herald).
+pub fn draw_objective_ring<M>(
+    mut v: ui.View<M>,
+    key: str,
+    name: str,
+    alive: bool,
+    secs_remaining: u64,
+    total_cd: u64,
+    size: f32,
+) {
+    let ring_col = if alive {
+        ui.Color.srgb(56, 201, 143, 1.0)
+    } else if secs_remaining <= 45 {
+        ui.Color.srgb(232, 177, 67, 1.0)
+    } else {
+        ui.Color.srgb(201, 164, 92, 1.0)
+    }
+    let track_col = ui.Color.srgb(237, 230, 223, 0.12)
+    let progress: f32 = if alive || total_cd == 0 {
+        1.0
+    } else {
+        let rem_f = secs_remaining.to_f32()
+        let tot_f = total_cd.to_f32()
+        clamp01_f32(1.0 - (rem_f / tot_f))
+    }
+    let timer_txt = if alive { "LIVE" } else { format_mmss(secs_remaining) }
+
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        v.canvas_static("ring", ui.Size { w: size, h: size }) { mut c =>
+            let cx = size * 0.5
+            let cy = size * 0.5
+            let r = size * 0.42
+            let center = ui.canvas.Pt { x: cx, y: cy }
+            let a0: f32 = -1.5707963
+            let a1: f32 = 4.7123890
+            c.arc(center, r, a0, a1, ui.canvas.StrokeStyle { width: 3.5, ink: track_col, caps: ui.CAP_ROUND })
+            c.ring(center, r, a0, a1, progress, ui.canvas.StrokeStyle { width: 4.0, ink: ring_col, caps: ui.CAP_ROUND })
+        }
+        v.col("lbls", ui.Box { w: .Fill, h: .Fill, gap: 1.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("nm", std.text.upper(name), v.style(ui.Style { font: font_label_center(10.0), color: .Some(col_ink_soft()) }))
+            v.text("tm", timer_txt, v.style(ui.Style { font: font_display_center(13.5), color: .Some(ring_col) }))
+        }
+    }
+}
+
+// Blue vs Red diagonal-hatched kill dominance tug-of-war bar.
+pub fn draw_team_kill_bar<M>(
+    mut v: ui.View<M>,
+    key: str,
+    blue_kills: u64,
+    red_kills: u64,
+    w: f32,
+    h: f32,
+) {
+    let total = blue_kills + red_kills
+    let target: f32 = if total > 0 { blue_kills.to_f32() / total.to_f32() } else { 0.5 }
+    let anim = v.spring("live_kill_tug", clamp01_f32(target), ui.motion.SETTLE)
+    let blue_col = ui.Color.srgb(90, 169, 230, 0.92)
+    let red_col = ui.Color.srgb(229, 90, 100, 0.85)
+    let dark_stripe = ui.Color.srgb(9, 7, 8, 0.36)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let split_x = w * anim
+        c.line(ui.canvas.Pt { x: 0.0, y: h * 0.5 }, ui.canvas.Pt { x: w, y: h * 0.5 }, ui.canvas.StrokeStyle { width: h, ink: red_col })
+        if split_x > 1.0 {
+            c.line(ui.canvas.Pt { x: 0.0, y: h * 0.5 }, ui.canvas.Pt { x: split_x, y: h * 0.5 }, ui.canvas.StrokeStyle { width: h, ink: blue_col })
+        }
+        let pitch: f32 = 7.0
+        let steps = ((w + h) / pitch).to_u64()
+        let lim = if steps < 48 { steps } else { 48 }
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink: dark_stripe }
+        for i in 0..lim {
+            let x = i.to_f32() * pitch
+            c.line(ui.canvas.Pt { x: x, y: h }, ui.canvas.Pt { x: x + h * 0.7, y: 0.0 }, st)
+        }
+        c.line(ui.canvas.Pt { x: w * 0.5, y: 0.0 }, ui.canvas.Pt { x: w * 0.5, y: h }, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(237, 230, 223, 0.85) })
+    }
+    v.decorative()
+}
+
+// 45-degree chamfered antique-gold primary CTA background drawn on GPU triangles.
+pub fn draw_chamfer_gold_bg<M>(mut v: ui.View<M>, key: str, w: f32, h: f32, hot: bool) {
+    let ch: f32 = 6.0
+    let top_col = if hot { ui.Color.srgb(246, 218, 146, 1.0) } else { ui.Color.srgb(232, 201, 127, 1.0) }
+    let bot_col = if hot { ui.Color.srgb(204, 162, 76, 1.0) } else { ui.Color.srgb(184, 143, 66, 1.0) }
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let p0 = ui.canvas.Pt { x: ch, y: 0.0 }
+        let p1 = ui.canvas.Pt { x: w, y: 0.0 }
+        let p2 = ui.canvas.Pt { x: w, y: h - ch }
+        let p3 = ui.canvas.Pt { x: w - ch, y: h }
+        let p4 = ui.canvas.Pt { x: 0.0, y: h }
+        let p5 = ui.canvas.Pt { x: 0.0, y: ch }
+        c.tri(p0, p1, p5, top_col, top_col, top_col, 0u32)
+        c.tri(p1, p2, p5, top_col, bot_col, top_col, 0u32)
+        c.tri(p2, p4, p5, bot_col, bot_col, top_col, 0u32)
+        c.tri(p2, p3, p4, bot_col, bot_col, bot_col, 0u32)
+        // Top specular rim
+        c.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255, 240, 198, 0.72) })
+    }
+    v.decorative()
+}
+
+// --- Clean Vector Icons (16x16 mathematically centered GPU strokes) ---
+
+pub fn draw_icon_search<M>(mut v: ui.View<M>, key: str, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.6, ink: col, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt { x: 7.0, y: 7.0 }, 4.5, 0.0, TAU_F32, st)
+        c.line(ui.canvas.Pt { x: 10.4, y: 10.4 }, ui.canvas.Pt { x: 13.8, y: 13.8 }, st)
+    }
+    v.decorative()
+}
+
+pub fn draw_icon_swap<M>(mut v: ui.View<M>, key: str, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: col, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt { x: 3.0, y: 5.5 }, ui.canvas.Pt { x: 13.0, y: 5.5 }, st)
+        c.line(ui.canvas.Pt { x: 10.2, y: 3.0 }, ui.canvas.Pt { x: 13.0, y: 5.5 }, st)
+        c.line(ui.canvas.Pt { x: 13.0, y: 10.5 }, ui.canvas.Pt { x: 3.0, y: 10.5 }, st)
+        c.line(ui.canvas.Pt { x: 5.8, y: 13.0 }, ui.canvas.Pt { x: 3.0, y: 10.5 }, st)
+    }
+    v.decorative()
+}
+
+pub fn draw_icon_sync<M>(mut v: ui.View<M>, key: str, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 15.0, h: 15.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: col, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt { x: 7.5, y: 7.5 }, 4.8, -0.7, 3.5, st)
+        c.line(ui.canvas.Pt { x: 10.8, y: 3.6 }, ui.canvas.Pt { x: 11.4, y: 6.2 }, st)
+        c.line(ui.canvas.Pt { x: 10.8, y: 3.6 }, ui.canvas.Pt { x: 8.3, y: 4.3 }, st)
+    }
+    v.decorative()
+}
+
+pub fn draw_icon_chevron_down<M>(mut v: ui.View<M>, key: str, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: col, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt { x: 2.5, y: 4.5 }, ui.canvas.Pt { x: 6.0, y: 8.0 }, st)
+        c.line(ui.canvas.Pt { x: 6.0, y: 8.0 }, ui.canvas.Pt { x: 9.5, y: 4.5 }, st)
+    }
+    v.decorative()
+}
+
+// 0=Build, 1=Tier List, 2=Matchups, 3=Live Match, 4=Overlays
+pub fn draw_nav_icon<M>(mut v: ui.View<M>, key: str, kind: u8, col: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: col, caps: ui.CAP_ROUND }
+        if kind == 0u8 {
+            // Build diamond / rune crest
+            c.line(ui.canvas.Pt { x: 8.0, y: 2.0 }, ui.canvas.Pt { x: 13.5, y: 8.0 }, st)
+            c.line(ui.canvas.Pt { x: 13.5, y: 8.0 }, ui.canvas.Pt { x: 8.0, y: 14.0 }, st)
+            c.line(ui.canvas.Pt { x: 8.0, y: 14.0 }, ui.canvas.Pt { x: 2.5, y: 8.0 }, st)
+            c.line(ui.canvas.Pt { x: 2.5, y: 8.0 }, ui.canvas.Pt { x: 8.0, y: 2.0 }, st)
+            c.arc(ui.canvas.Pt { x: 8.0, y: 8.0 }, 1.6, 0.0, TAU_F32, st)
+        } else if kind == 1u8 {
+            // Tier bars
+            c.line(ui.canvas.Pt { x: 3.0, y: 4.0 }, ui.canvas.Pt { x: 13.5, y: 4.0 }, st)
+            c.line(ui.canvas.Pt { x: 3.0, y: 8.0 }, ui.canvas.Pt { x: 10.5, y: 8.0 }, st)
+            c.line(ui.canvas.Pt { x: 3.0, y: 12.0 }, ui.canvas.Pt { x: 7.5, y: 12.0 }, st)
+        } else if kind == 2u8 {
+            // Matchups crossed blades
+            c.line(ui.canvas.Pt { x: 3.0, y: 13.0 }, ui.canvas.Pt { x: 13.0, y: 3.0 }, st)
+            c.line(ui.canvas.Pt { x: 13.0, y: 13.0 }, ui.canvas.Pt { x: 3.0, y: 3.0 }, st)
+            c.line(ui.canvas.Pt { x: 9.5, y: 3.0 }, ui.canvas.Pt { x: 13.0, y: 3.0 }, st)
+            c.line(ui.canvas.Pt { x: 13.0, y: 3.0 }, ui.canvas.Pt { x: 13.0, y: 6.5 }, st)
+        } else if kind == 3u8 {
+            // Live broadcast pulse
+            c.line(ui.canvas.Pt { x: 1.8, y: 8.5 }, ui.canvas.Pt { x: 4.8, y: 8.5 }, st)
+            c.line(ui.canvas.Pt { x: 4.8, y: 8.5 }, ui.canvas.Pt { x: 6.8, y: 3.2 }, st)
+            c.line(ui.canvas.Pt { x: 6.8, y: 3.2 }, ui.canvas.Pt { x: 9.2, y: 12.8 }, st)
+            c.line(ui.canvas.Pt { x: 9.2, y: 12.8 }, ui.canvas.Pt { x: 11.2, y: 8.5 }, st)
+            c.line(ui.canvas.Pt { x: 11.2, y: 8.5 }, ui.canvas.Pt { x: 14.2, y: 8.5 }, st)
+        } else {
+            // Overlays stacked frames
+            c.line(ui.canvas.Pt { x: 2.5, y: 4.0 }, ui.canvas.Pt { x: 11.5, y: 4.0 }, st)
+            c.line(ui.canvas.Pt { x: 11.5, y: 4.0 }, ui.canvas.Pt { x: 11.5, y: 10.5 }, st)
+            c.line(ui.canvas.Pt { x: 11.5, y: 10.5 }, ui.canvas.Pt { x: 2.5, y: 10.5 }, st)
+            c.line(ui.canvas.Pt { x: 2.5, y: 10.5 }, ui.canvas.Pt { x: 2.5, y: 4.0 }, st)
+            c.line(ui.canvas.Pt { x: 6.0, y: 13.0 }, ui.canvas.Pt { x: 14.0, y: 13.0 }, st)
+            c.line(ui.canvas.Pt { x: 14.0, y: 13.0 }, ui.canvas.Pt { x: 14.0, y: 7.0 }, st)
+        }
+    }
+    v.decorative()
+}
+
+// --- Clean Precision Data Visualization Primitives ---
+
+// Crisp radial win-rate gauge (NO colliding 3D crystal behind text).
+pub fn draw_matchup_wr_gauge<M>(mut v: ui.View<M>, key: str, size: f32, win_rate: f64) {
+    let wr_f = clamp01_f32(win_rate.to_f32())
+    let anim = v.spring("mu_gauge_wr", wr_f, ui.motion.SETTLE)
+    let accent = if wr_f >= 0.525 {
+        ui.Color.srgb(61, 214, 152, 1.0)
+    } else if wr_f >= 0.50 {
+        ui.Color.srgb(88, 218, 162, 1.0)
+    } else if wr_f >= 0.48 {
+        ui.Color.srgb(240, 180, 67, 1.0)
+    } else {
+        ui.Color.srgb(242, 95, 104, 1.0)
+    }
+    let track = ui.Color.srgb(255, 255, 255, 0.11)
+    let halo = accent.with_alpha(0.14)
+    let center_fill = ui.Color.srgb(16, 16, 22, 0.86)
+
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let cx = size * 0.5
+        let cy = size * 0.5
+        let r = size * 0.41
+        let center = ui.canvas.Pt { x: cx, y: cy }
+        let a0: f32 = -1.5707963
+        let a1: f32 = 4.7123890
+
+        // Soft inner dark disc for instant text readability
+        c.arc(center, r * 0.56, a0, a1, ui.canvas.StrokeStyle { width: r * 1.12, ink: center_fill })
+        // Ambient accent halo
+        c.arc(center, r, a0, a1, ui.canvas.StrokeStyle { width: 12.0, ink: halo })
+        // Track & animated arc
+        c.arc(center, r, a0, a1, ui.canvas.StrokeStyle { width: 5.5, ink: track, caps: ui.CAP_ROUND })
+        c.ring(center, r, a0, a1, anim, ui.canvas.StrokeStyle { width: 6.0, ink: accent, caps: ui.CAP_ROUND })
+        // Subtle outer calibration ring
+        c.arc(center, r + 9.0, a0, a1, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(212, 175, 99, 0.24) })
+    }
+    v.decorative()
+}
+
+// Clean rounded progress bar (replaces noisy zebra hatching).
+pub fn draw_clean_bar<M>(
+    mut v: ui.View<M>,
+    key: str,
+    spring_name: str,
+    ratio_0_to_1: f64,
+    accent: ui.Color,
+    w: f32,
+    h: f32,
+) {
+    let target = clamp01_f32(ratio_0_to_1.to_f32())
+    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let track = ui.Color.srgb(255, 255, 255, 0.08)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let r = h * 0.5
+        let cy = r
+        c.line(
+            ui.canvas.Pt { x: r, y: cy },
+            ui.canvas.Pt { x: w - r, y: cy },
+            ui.canvas.StrokeStyle { width: h, ink: track, caps: ui.CAP_ROUND },
+        )
+        let fill_w = w * anim
+        if fill_w > h {
+            c.line(
+                ui.canvas.Pt { x: r, y: cy },
+                ui.canvas.Pt { x: fill_w - r, y: cy },
+                ui.canvas.StrokeStyle { width: h, ink: accent, caps: ui.CAP_ROUND },
+            )
+        }
+    }
+    v.decorative()
+}
+
+// Clean rounded tug-of-war bar with center 50% tick.
+pub fn draw_tug_bar<M>(
+    mut v: ui.View<M>,
+    key: str,
+    spring_name: str,
+    ratio_0_to_1: f64,
+    w: f32,
+    h: f32,
+) {
+    let target = clamp01_f32(ratio_0_to_1.to_f32())
+    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let left_col = ui.Color.srgb(61, 214, 152, 0.92)
+    let right_col = ui.Color.srgb(242, 95, 104, 0.52)
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let r = h * 0.5
+        let cy = r
+        c.line(
+            ui.canvas.Pt { x: r, y: cy },
+            ui.canvas.Pt { x: w - r, y: cy },
+            ui.canvas.StrokeStyle { width: h, ink: right_col, caps: ui.CAP_ROUND },
+        )
+        let split_x = w * anim
+        if split_x > h {
+            c.line(
+                ui.canvas.Pt { x: r, y: cy },
+                ui.canvas.Pt { x: split_x - r, y: cy },
+                ui.canvas.StrokeStyle { width: h, ink: left_col, caps: ui.CAP_ROUND },
+            )
+        }
+        c.line(
+            ui.canvas.Pt { x: w * 0.5, y: 0.0 },
+            ui.canvas.Pt { x: w * 0.5, y: h },
+            ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(255, 255, 255, 0.78) },
+        )
+    }
+    v.decorative()
+}
+
+// Smooth win-rate-by-game-length line chart (0-25m .. 40m+).
+pub fn draw_game_length_chart<M>(
+    mut v: ui.View<M>,
+    key: str,
+    points: [GameLengthPoint],
+    w: f32,
+    h: f32,
+) {
+    let n = points.len()
+    if n < 2 { return }
+    let min_wr: f32 = 0.44
+    let max_wr: f32 = 0.58
+    let pad_x: f32 = 16.0
+    let pad_y: f32 = 12.0
+    let plot_w = w - pad_x * 2.0
+    let plot_h = h - pad_y * 2.0
+
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        // 50% baseline dashed/subtle reference
+        let base_t = clamp01_f32((0.50 - min_wr) / (max_wr - min_wr))
+        let base_y = pad_y + plot_h * (1.0 - base_t)
+        c.line(
+            ui.canvas.Pt { x: pad_x, y: base_y },
+            ui.canvas.Pt { x: w - pad_x, y: base_y },
+            ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(255, 255, 255, 0.14) },
+        )
+
+        let step = plot_w / (n.to_f32() - 1.0)
+        for i in 0..(n - 1) {
+            let p0 = points[i]
+            let p1 = points[i + 1]
+            let t0 = clamp01_f32((p0.win_rate.to_f32() - min_wr) / (max_wr - min_wr))
+            let t1 = clamp01_f32((p1.win_rate.to_f32() - min_wr) / (max_wr - min_wr))
+            let x0 = pad_x + i.to_f32() * step
+            let y0 = pad_y + plot_h * (1.0 - t0)
+            let x1 = pad_x + (i + 1).to_f32() * step
+            let y1 = pad_y + plot_h * (1.0 - t1)
+            let line_col = if (p0.win_rate + p1.win_rate) * 0.5 >= 0.50 {
+                ui.Color.srgb(61, 214, 152, 0.92)
+            } else {
+                ui.Color.srgb(240, 180, 67, 0.92)
+            }
+            // Subtle area wash under segment
+            let bot_col = line_col.with_alpha(0.0)
+            let top_wash = line_col.with_alpha(0.14)
+            c.tri(ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x0, y: h - pad_y }, top_wash, top_wash, bot_col, 0u32)
+            c.tri(ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x1, y: h - pad_y }, ui.canvas.Pt { x: x0, y: h - pad_y }, top_wash, bot_col, bot_col, 0u32)
+            c.line(ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.StrokeStyle { width: 2.2, ink: line_col, caps: ui.CAP_ROUND })
+        }
+
+        // Data dots
+        for i in 0..n {
+            let p = points[i]
+            let t = clamp01_f32((p.win_rate.to_f32() - min_wr) / (max_wr - min_wr))
+            let x = pad_x + i.to_f32() * step
+            let y = pad_y + plot_h * (1.0 - t)
+            let col = if p.win_rate >= 0.50 { ui.Color.srgb(61, 214, 152, 1.0) } else { ui.Color.srgb(240, 180, 67, 1.0) }
+            c.arc(ui.canvas.Pt { x: x, y: y }, 3.2, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 3.0, ink: col })
+            c.arc(ui.canvas.Pt { x: x, y: y }, 1.6, 0.0, TAU_F32, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(244, 242, 238, 1.0) })
+        }
+    }
+    v.decorative()
+}
+
+// --- Sleek Vertical Scrollbar Overlay ---
+
+pub fn draw_scrollbar_rail<M>(
+    mut v: ui.View<M>,
+    key: str,
+    scroll_y: f32,
+    content_h: f32,
+    viewport_h: f32,
+) {
+    if content_h <= viewport_h + 2.0 || viewport_h <= 24.0 {
+        return
+    }
+    let track_w: f32 = 8.0
+    let pad_y: f32 = 6.0
+    let usable_h = viewport_h - pad_y * 2.0
+    if usable_h <= 16.0 {
+        return
+    }
+    let max_scroll = content_h - viewport_h
+    let frac = clamp01_f32(scroll_y / max_scroll)
+    let raw_thumb = usable_h * (viewport_h / content_h)
+    let thumb_h = if raw_thumb < 32.0 { 32.0 } else if raw_thumb > usable_h { usable_h } else { raw_thumb }
+    let thumb_y = pad_y + (usable_h - thumb_h) * frac
+    let cx = track_w * 0.5
+    let track_col = ui.Color.srgb(255, 255, 255, 0.05)
+    let thumb_col = ui.Color.srgb(235, 230, 224, 0.30)
+
+    v.canvas_static(key, ui.Size { w: track_w, h: viewport_h }) { mut c =>
+        c.line(
+            ui.canvas.Pt { x: cx, y: pad_y },
+            ui.canvas.Pt { x: cx, y: viewport_h - pad_y },
+            ui.canvas.StrokeStyle { width: 4.0, ink: track_col, caps: ui.CAP_ROUND },
+        )
+        c.line(
+            ui.canvas.Pt { x: cx, y: thumb_y },
+            ui.canvas.Pt { x: cx, y: thumb_y + thumb_h },
+            ui.canvas.StrokeStyle { width: 4.0, ink: thumb_col, caps: ui.CAP_ROUND },
+        )
+    }
+    v.decorative()
+}
+
+// --- League of Legends Protected In-Game UI Blueprint Overlay (for Overlays Studio) ---
+
+pub fn draw_lol_safe_zones_overlay<M>(mut v: ui.View<M>, key: str, w: f32, h: f32) {
+    let fill = ui.Color.srgb(225, 45, 57, 0.08)
+    let rim = ui.Color.srgb(248, 72, 84, 0.42)
+    v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.2, ink: rim, caps: ui.CAP_ROUND }
+        // 7 normalized LoL HUD regions matching lol_protected_zones
+        let xs: [f32; 7] = [0.0, 0.34, 0.76, 0.91, 0.0, 0.24, 0.77]
+        let ys: [f32; 7] = [0.0, 0.0, 0.0, 0.14, 0.64, 0.77, 0.64]
+        let ws: [f32; 7] = [0.21, 0.32, 0.24, 0.09, 0.25, 0.52, 0.23]
+        let hs: [f32; 7] = [0.13, 0.09, 0.07, 0.50, 0.36, 0.23, 0.36]
+        for i in 0..7 {
+            let x0 = xs[i] * w
+            let y0 = ys[i] * h
+            let x1 = x0 + ws[i] * w
+            let y1 = y0 + hs[i] * h
+            let tl = ui.canvas.Pt { x: x0, y: y0 }
+            let tr = ui.canvas.Pt { x: x1, y: y0 }
+            let br = ui.canvas.Pt { x: x1, y: y1 }
+            let bl = ui.canvas.Pt { x: x0, y: y1 }
+            c.tri_solid(tl, tr, bl, fill, 0u32)
+            c.tri_solid(tr, br, bl, fill, 0u32)
+            c.line(tl, tr, st)
+            c.line(tr, br, st)
+            c.line(br, bl, st)
+            c.line(bl, tl, st)
+        }
+    }
+    v.decorative()
+}

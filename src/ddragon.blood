@@ -1,0 +1,912 @@
+namespace lolalolxd
+
+// Riot Data Dragon client with patch-keyed disk cache and static catalog lookups.
+
+fn cache_root() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? "."
+    std.path.join(std.path.join(base, "lolalolxd"), "cache")
+}
+
+pub fn cache_dir_for_patch(patch: str) -> str needs { std.sys.Env } {
+    std.path.join(cache_root(), patch)
+}
+
+fn read_cached_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None },
+        Malformed { .. } => { return .None },
+    }
+    if text.is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+fn write_cached_text(dir: str, path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let _ = try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn fetch_text_cached(
+    dir: str,
+    path: str,
+    url: str,
+) -> str needs { HttpTransport, std.sys.Fs } fails { HttpError } {
+    if read_cached_text(path) is .Some(cached) {
+        return cached
+    }
+    let resp = HttpTransport.send(HttpRequest.get(url))?
+    if !resp.is_ok() {
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "ddragon GET $url returned HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+    write_cached_text(dir, path, resp.body)
+    resp.body
+}
+
+pub fn parse_latest_patch(versions_json: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(versions_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let first = cur.index(0)?
+    first.as_str()?
+}
+
+pub fn fetch_latest_patch() -> str needs { HttpTransport, std.sys.Fs, std.sys.Env } fails { HttpError, std.json.Bad } {
+    let root = cache_root()
+    let cache_file = std.path.join(root, "latest_patch.txt")
+    let url = "https://ddragon.leagueoflegends.com/api/versions.json"
+
+    let resp = try { HttpTransport.send(HttpRequest.get(url))? } catch {
+        e => {
+            if read_cached_text(cache_file) is .Some(cached) {
+                let trimmed = cached.trim()
+                if !trimmed.is_empty() {
+                    return trimmed
+                }
+            }
+            fail e
+        },
+    }
+
+    if !resp.is_ok() {
+        if read_cached_text(cache_file) is .Some(cached) {
+            let trimmed = cached.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "ddragon versions.json returned HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+
+    let patch = parse_latest_patch(resp.body)?
+    write_cached_text(root, cache_file, patch)
+    patch
+}
+
+fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    let na = la.len()
+    let nb = lb.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0..n {
+        let ba = la.byte(i)
+        let bb = lb.byte(i)
+        if ba < bb {
+            return Ordering.Less
+        }
+        if ba > bb {
+            return Ordering.Greater
+        }
+    }
+    if na < nb {
+        Ordering.Less
+    } else if na > nb {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn parse_champions_json(json: str) -> Vec<ChampionInfo> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data")?
+    let champs: Vec<ChampionInfo> = []
+
+    loop (it: std.json.Cursor = data) {
+        let next = it.next_field()?
+        match next {
+            .None => { break },
+            .Some(field) => {
+                let v = field.value
+                let key_str = v.str_or("id", "")?
+                let num_key_str = v.str_or("key", "")?
+                let id = try { std.num.parse_u64(num_key_str)? } catch {
+                    Malformed { .. } => {
+                        fail std.json.Bad {
+                            at: v.offset(),
+                            field: .Some("key"),
+                            expected: "numeric champion key",
+                            found: std.json.Token.Other,
+                        }
+                    },
+                    std.Overflow { .. } => {
+                        fail std.json.Bad {
+                            at: v.offset(),
+                            field: .Some("key"),
+                            expected: "u64 champion key",
+                            found: std.json.Token.Other,
+                        }
+                    },
+                }
+                let name = v.str_or("name", key_str)?
+                let title = v.str_or("title", "")?
+                champs.push(ChampionInfo {
+                    id: id,
+                    key: key_str,
+                    name: name,
+                    title: title,
+                })
+                continue(it)
+            },
+        }
+    }
+
+    champs.sort_by() { a, b =>
+        let c = cmp_str_ci(a.name, b.name)
+        if c == Ordering.Equal {
+            if a.id < b.id {
+                Ordering.Less
+            } else if a.id > b.id {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        } else {
+            c
+        }
+    }
+    champs
+}
+
+pub fn parse_runes_json(json: str) -> Vec<RuneTreeInfo> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let trees: Vec<RuneTreeInfo> = []
+
+    loop (tree_it: std.json.Cursor = root) {
+        let next_tree = tree_it.next_elem()?
+        match next_tree {
+            .None => { break },
+            .Some(tree_cur) => {
+                let tree_id = tree_cur.u64_or("id", 0)?
+                let tree_key = tree_cur.str_or("key", "")?
+                let tree_name = tree_cur.str_or("name", "")?
+                let tree_icon = tree_cur.str_or("icon", "")?
+                let slots: Vec<Vec<RuneInfo>> = []
+
+                let slots_cur = tree_cur.field("slots")?
+                let slot_idx: u64 = 0
+                loop (slot_it: std.json.Cursor = slots_cur) {
+                    let next_slot = slot_it.next_elem()?
+                    match next_slot {
+                        .None => { break },
+                        .Some(slot_cur) => {
+                            let slot_runes: Vec<RuneInfo> = []
+                            let runes_cur = slot_cur.field("runes")?
+                            loop (rune_it: std.json.Cursor = runes_cur) {
+                                let next_rune = rune_it.next_elem()?
+                                match next_rune {
+                                    .None => { break },
+                                    .Some(rune_cur) => {
+                                        let r_id = rune_cur.u64_or("id", 0)?
+                                        let r_key = rune_cur.str_or("key", "")?
+                                        let r_name = rune_cur.str_or("name", "")?
+                                        let r_icon = rune_cur.str_or("icon", "")?
+                                        slot_runes.push(RuneInfo {
+                                            id: r_id,
+                                            key: r_key,
+                                            name: r_name,
+                                            icon: r_icon,
+                                            tree_id: tree_id,
+                                            slot: slot_idx,
+                                        })
+                                        continue(rune_it)
+                                    },
+                                }
+                            }
+                            slots.push(slot_runes)
+                            slot_idx += 1
+                            continue(slot_it)
+                        },
+                    }
+                }
+
+                trees.push(RuneTreeInfo {
+                    id: tree_id,
+                    key: tree_key,
+                    name: tree_name,
+                    icon: tree_icon,
+                    slots: slots,
+                })
+                continue(tree_it)
+            },
+        }
+    }
+
+    trees
+}
+
+fn builtin_summoner_spells() -> Map<u64, str> {
+    let m: Map<u64, str> = Map.new()
+    m.insert(1, "Cleanse")
+    m.insert(3, "Exhaust")
+    m.insert(4, "Flash")
+    m.insert(6, "Ghost")
+    m.insert(7, "Heal")
+    m.insert(11, "Smite")
+    m.insert(12, "Teleport")
+    m.insert(14, "Ignite")
+    m.insert(21, "Barrier")
+    m.insert(32, "Mark")
+    m
+}
+
+pub fn parse_items_with_gold_json(json: str) -> (Map<u64, str>, Map<u64, u64>) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data")?
+    let items: Map<u64, str> = Map.new()
+    let golds: Map<u64, u64> = Map.new()
+
+    loop (it: std.json.Cursor = data) {
+        let next = it.next_field()?
+        match next {
+            .None => { break },
+            .Some(field) => {
+                let id_opt: Option<u64> = try {
+                    let k = std.text.from_utf8_slice(field.key_raw)?
+                    .Some(std.num.parse_u64(k)?)
+                } catch {
+                    Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if id_opt is .Some(id) {
+                    let name = field.value.str_or("name", "")?
+                    if !name.is_empty() {
+                        items.insert(id, name)
+                    }
+                    let gold_opt: Option<u64> = try {
+                        let g = field.value.field("gold")?
+                        .Some(g.u64_or("total", 0)?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if gold_opt is .Some(total) {
+                        golds.insert(id, total)
+                    }
+                }
+                continue(it)
+            },
+        }
+    }
+
+    (items, golds)
+}
+
+pub fn parse_items_json(json: str) -> Map<u64, str> fails { std.json.Bad } {
+    let (items, _golds) = parse_items_with_gold_json(json)?
+    items
+}
+
+pub fn build_catalog_indexes(mut cat: StaticCatalog) {
+    let champ_idx: Map<u64, u64> = Map.new()
+    for i in 0..cat.champions.len() {
+        champ_idx.insert(cat.champions[i].id, i)
+    }
+
+    let rune_name_map: Map<u64, str> = Map.new()
+    rune_name_map.insert(5008, "Adaptive Force")
+    rune_name_map.insert(5005, "Attack Speed")
+    rune_name_map.insert(5007, "Ability Haste")
+    rune_name_map.insert(5010, "Move Speed")
+    rune_name_map.insert(5001, "Health Scaling")
+    rune_name_map.insert(5011, "Health")
+    rune_name_map.insert(5013, "Tenacity & Slow Resist")
+
+    let rune_icon_map: Map<u64, str> = Map.new()
+    rune_icon_map.insert(5008, "perk-images/StatMods/StatModsAdaptiveForceIcon.png")
+    rune_icon_map.insert(5005, "perk-images/StatMods/StatModsAttackSpeedIcon.png")
+    rune_icon_map.insert(5007, "perk-images/StatMods/StatModsCDRScalingIcon.png")
+    rune_icon_map.insert(5010, "perk-images/StatMods/StatModsMovementSpeedIcon.png")
+    rune_icon_map.insert(5001, "perk-images/StatMods/StatModsHealthScalingIcon.png")
+    rune_icon_map.insert(5011, "perk-images/StatMods/StatModsHealthPlusIcon.png")
+    rune_icon_map.insert(5013, "perk-images/StatMods/StatModsTenacityIcon.png")
+
+    let style_name_map: Map<u64, str> = Map.new()
+    style_name_map.insert(8000, "Precision")
+    style_name_map.insert(8100, "Domination")
+    style_name_map.insert(8200, "Sorcery")
+    style_name_map.insert(8300, "Inspiration")
+    style_name_map.insert(8400, "Resolve")
+
+    for tree in cat.rune_trees {
+        style_name_map.insert(tree.id, tree.name.clone())
+        for slot in tree.slots {
+            for r in slot {
+                rune_name_map.insert(r.id, r.name.clone())
+                if !r.icon.is_empty() {
+                    rune_icon_map.insert(r.id, r.icon.clone())
+                }
+            }
+        }
+    }
+
+    cat.champ_idx = champ_idx
+    cat.rune_name_map = rune_name_map
+    cat.rune_icon_map = rune_icon_map
+    cat.style_name_map = style_name_map
+}
+
+pub fn load_catalog(patch: str) -> StaticCatalog needs { HttpTransport, std.sys.Fs, std.sys.Env } fails { HttpError, std.json.Bad } {
+    let dir = cache_dir_for_patch(patch)
+    let champ_path = std.path.join(dir, "champion.json")
+    let runes_path = std.path.join(dir, "runesReforged.json")
+    let items_path = std.path.join(dir, "item.json")
+    let champ_url = "https://ddragon.leagueoflegends.com/cdn/$patch/data/en_US/champion.json"
+    let runes_url = "https://ddragon.leagueoflegends.com/cdn/$patch/data/en_US/runesReforged.json"
+    let items_url = "https://ddragon.leagueoflegends.com/cdn/$patch/data/en_US/item.json"
+
+    let champ_json = fetch_text_cached(dir, champ_path, champ_url)?
+    let runes_json = fetch_text_cached(dir, runes_path, runes_url)?
+
+    let champions = parse_champions_json(champ_json)?
+    let rune_trees = parse_runes_json(runes_json)?
+    let (items, item_gold): (Map<u64, str>, Map<u64, u64>) = try {
+        let items_json = fetch_text_cached(dir, items_path, items_url)?
+        parse_items_with_gold_json(items_json)?
+    } catch {
+        HttpError { .. } => (Map.new(), Map.new()),
+        std.json.Bad { .. } => (Map.new(), Map.new()),
+    }
+
+    let cat = StaticCatalog {
+        version: patch.clone(),
+        champions: champions,
+        rune_trees: rune_trees,
+        items: items,
+        item_gold: item_gold,
+        summoner_spells: builtin_summoner_spells(),
+    }
+    build_catalog_indexes(mut cat)
+    cat
+}
+
+pub fn champ_name(cat: StaticCatalog, id: u64) -> str {
+    if cat.champ_idx.len() > 0 {
+        if cat.champ_idx.lookup(id) is .Some(idx) {
+            if idx < cat.champions.len() {
+                return cat.champions[idx].name.clone()
+            }
+        }
+        return "Champ #$id"
+    }
+    for c in cat.champions {
+        if c.id == id {
+            return c.name.clone()
+        }
+    }
+    "Champ #$id"
+}
+
+pub fn champ_title(cat: StaticCatalog, id: u64) -> str {
+    if cat.champ_idx.len() > 0 {
+        if cat.champ_idx.lookup(id) is .Some(idx) {
+            if idx < cat.champions.len() {
+                return cat.champions[idx].title.clone()
+            }
+        }
+        return ""
+    }
+    for c in cat.champions {
+        if c.id == id {
+            return c.title.clone()
+        }
+    }
+    ""
+}
+
+pub fn item_name(cat: StaticCatalog, id: u64) -> str {
+    match cat.items.lookup(id) {
+        .Some(nm) => nm,
+        .None => "Item #$id",
+    }
+}
+
+pub fn item_gold(cat: StaticCatalog, id: u64) -> u64 {
+    cat.item_gold.lookup(id) ?? 0
+}
+
+pub fn assemble_full_build(ov: ChampOverview, cat: StaticCatalog) -> FullBuildPlan {
+    let starter_ids: Vec<u64> = []
+    if ov.stats.starting_items.len() > 0 {
+        for id in ov.stats.starting_items[0].item_ids {
+            starter_ids.push(id)
+        }
+    }
+
+    let boots_id: u64 = 0
+    if ov.stats.boots.len() > 0 && ov.stats.boots[0].item_ids.len() > 0 {
+        boots_id = ov.stats.boots[0].item_ids[0]
+    }
+
+    let core_ids: Vec<u64> = []
+    if ov.stats.core_items.len() > 0 {
+        for id in ov.stats.core_items[0].item_ids {
+            core_ids.push(id)
+        }
+    }
+
+    let late_ids: Vec<u64> = []
+    for entry in ov.stats.last_items {
+        if late_ids.len() >= 3 {
+            break
+        }
+        if entry.item_ids.len() == 0 {
+            continue
+        }
+        let id = entry.item_ids[0]
+        if id == 0 || id == boots_id || core_ids.contains(id) || late_ids.contains(id) {
+            continue
+        }
+        // Skip starter items and consumables so late slots recommend completed items.
+        if id == 1054 || id == 1055 || id == 1056 || id == 1082 || id == 1083 || id == 2003 || id == 2031 || id == 2055 {
+            continue
+        }
+        late_ids.push(id)
+    }
+
+    let total_gold: u64 = 0
+    if boots_id > 0 {
+        total_gold += item_gold(cat, boots_id)
+    }
+    for id in core_ids {
+        total_gold += item_gold(cat, id)
+    }
+    for id in late_ids {
+        total_gold += item_gold(cat, id)
+    }
+
+    FullBuildPlan {
+        starter_ids: starter_ids,
+        boots_id: boots_id,
+        core_ids: core_ids,
+        late_ids: late_ids,
+        total_gold: total_gold,
+        source_label: "OP.GG Ranked (${ov.stats.tier.display_name()}) · Patch ${ov.stats.patch}",
+    }
+}
+
+pub fn search_champions(cat: StaticCatalog, query: str) -> Vec<ChampionInfo> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<ChampionInfo> = []
+    for c in cat.champions {
+        if q.is_empty() || std.text.lower(c.name).contains(q) || std.text.lower(c.key).contains(q) {
+            out.push(ChampionInfo {
+                id: c.id,
+                key: c.key.clone(),
+                name: c.name.clone(),
+                title: c.title.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn rune_name(cat: StaticCatalog, id: u64) -> str {
+    if cat.rune_name_map.len() > 0 {
+        return cat.rune_name_map.lookup(id) ?? "Rune #$id"
+    }
+    for tree in cat.rune_trees {
+        for slot in tree.slots {
+            for r in slot {
+                if r.id == id {
+                    return r.name.clone()
+                }
+            }
+        }
+    }
+    match id {
+        5008 => "Adaptive Force",
+        5005 => "Attack Speed",
+        5007 => "Ability Haste",
+        5010 => "Move Speed",
+        5001 => "Health Scaling",
+        5011 => "Health",
+        5013 => "Tenacity & Slow Resist",
+        _ => "Rune #$id",
+    }
+}
+
+pub fn style_name(cat: StaticCatalog, id: u64) -> str {
+    if cat.style_name_map.len() > 0 {
+        return cat.style_name_map.lookup(id) ?? "Style #$id"
+    }
+    for tree in cat.rune_trees {
+        if tree.id == id {
+            return tree.name.clone()
+        }
+    }
+    match id {
+        8000 => "Precision",
+        8100 => "Domination",
+        8200 => "Sorcery",
+        8300 => "Inspiration",
+        8400 => "Resolve",
+        _ => "Style #$id",
+    }
+}
+
+pub fn summoner_spell_name(id: u64) -> str {
+    match id {
+        1 => "Cleanse",
+        3 => "Exhaust",
+        4 => "Flash",
+        6 => "Ghost",
+        7 => "Heal",
+        11 => "Smite",
+        12 => "Teleport",
+        14 => "Ignite",
+        21 => "Barrier",
+        32 => "Mark",
+        _ => "Spell #$id",
+    }
+}
+
+pub fn summoner_spell_key(id: u64) -> str {
+    match id {
+        1 => "SummonerBoost",
+        3 => "SummonerExhaust",
+        4 => "SummonerFlash",
+        6 => "SummonerHaste",
+        7 => "SummonerHeal",
+        11 => "SummonerSmite",
+        12 => "SummonerTeleport",
+        14 => "SummonerDot",
+        21 => "SummonerBarrier",
+        32 => "SummonerSnowball",
+        _ => "",
+    }
+}
+
+pub fn champ_key(cat: StaticCatalog, id: u64) -> str {
+    if cat.champ_idx.len() > 0 {
+        if cat.champ_idx.lookup(id) is .Some(idx) {
+            if idx < cat.champions.len() {
+                return cat.champions[idx].key.clone()
+            }
+        }
+        return ""
+    }
+    for c in cat.champions {
+        if c.id == id {
+            return c.key.clone()
+        }
+    }
+    ""
+}
+
+pub fn champ_key_by_name(cat: StaticCatalog, name: str) -> str {
+    let low = std.text.lower(name.trim())
+    if low.is_empty() {
+        return ""
+    }
+    for c in cat.champions {
+        if std.text.lower(c.name) == low || std.text.lower(c.key) == low {
+            return c.key.clone()
+        }
+    }
+    // Strip spaces/apostrophes/dots for fuzzy match (e.g. "Kai'Sa", "Twisted Fate", "Dr. Mundo")
+    let stripped = low.replace(" ", "").replace("'", "").replace(".", "")
+    for c in cat.champions {
+        let cn = std.text.lower(c.name).replace(" ", "").replace("'", "").replace(".", "")
+        let ck = std.text.lower(c.key).replace(" ", "").replace("'", "").replace(".", "")
+        if cn == stripped || ck == stripped {
+            return c.key.clone()
+        }
+    }
+    ""
+}
+
+pub fn champ_id_by_name(cat: StaticCatalog, name: str) -> u64 {
+    let low = std.text.lower(name.trim())
+    if low.is_empty() {
+        return 0
+    }
+    for c in cat.champions {
+        if std.text.lower(c.name) == low || std.text.lower(c.key) == low {
+            return c.id
+        }
+    }
+    let stripped = low.replace(" ", "").replace("'", "").replace(".", "")
+    for c in cat.champions {
+        let cn = std.text.lower(c.name).replace(" ", "").replace("'", "").replace(".", "")
+        let ck = std.text.lower(c.key).replace(" ", "").replace("'", "").replace(".", "")
+        if cn == stripped || ck == stripped {
+            return c.id
+        }
+    }
+    0
+}
+
+pub fn rune_icon_path(cat: StaticCatalog, id: u64) -> str {
+    if cat.rune_icon_map.len() > 0 {
+        return cat.rune_icon_map.lookup(id) ?? ""
+    }
+    for tree in cat.rune_trees {
+        for slot in tree.slots {
+            for r in slot {
+                if r.id == id && !r.icon.is_empty() {
+                    return r.icon.clone()
+                }
+            }
+        }
+    }
+    match id {
+        5008 => "perk-images/StatMods/StatModsAdaptiveForceIcon.png",
+        5005 => "perk-images/StatMods/StatModsAttackSpeedIcon.png",
+        5007 => "perk-images/StatMods/StatModsCDRScalingIcon.png",
+        5010 => "perk-images/StatMods/StatModsMovementSpeedIcon.png",
+        5001 => "perk-images/StatMods/StatModsHealthScalingIcon.png",
+        5011 => "perk-images/StatMods/StatModsHealthPlusIcon.png",
+        5013 => "perk-images/StatMods/StatModsTenacityIcon.png",
+        _ => "",
+    }
+}
+
+pub fn style_icon_path(cat: StaticCatalog, id: u64) -> str {
+    for tree in cat.rune_trees {
+        if tree.id == id && !tree.icon.is_empty() {
+            return tree.icon.clone()
+        }
+    }
+    match id {
+        8000 => "perk-images/Styles/7201_Precision.png",
+        8100 => "perk-images/Styles/7200_Domination.png",
+        8200 => "perk-images/Styles/7202_Sorcery.png",
+        8300 => "perk-images/Styles/7203_Whimsy.png",
+        8400 => "perk-images/Styles/7204_Resolve.png",
+        _ => "",
+    }
+}
+
+pub fn champ_icon_url(patch: str, key: str) -> str {
+    "https://ddragon.leagueoflegends.com/cdn/$patch/img/champion/$key.png"
+}
+
+pub fn item_icon_url(patch: str, id: u64) -> str {
+    "https://ddragon.leagueoflegends.com/cdn/$patch/img/item/$id.png"
+}
+
+pub fn spell_icon_url(patch: str, key: str) -> str {
+    "https://ddragon.leagueoflegends.com/cdn/$patch/img/spell/$key.png"
+}
+
+pub fn rune_icon_url(icon_path: str) -> str {
+    "https://ddragon.leagueoflegends.com/cdn/img/$icon_path"
+}
+
+pub fn champ_splash_url(key: str) -> str {
+    "https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${key}_0.jpg"
+}
+
+pub fn decode_image_bytes(data: [u8], max_w: u64, max_h: u64) -> Option<DecodedImage> {
+    let caps = image.Caps { max_pixels: 8_388_608u64, max_chunks: 4096u64 }
+    let img_opt: Option<image.Image> = try {
+        .Some(image.decode(data, caps)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(decoded) = img_opt else {
+        return decode_png(data)
+    }
+    let w = decoded.w.to_u64()
+    let h = decoded.h.to_u64()
+    if w == 0 || h == 0 {
+        return .None
+    }
+    if max_w > 0 && max_h > 0 && (w > max_w || h > max_h) {
+        let sx = max_w.to_f64() / w.to_f64()
+        let sy = max_h.to_f64() / h.to_f64()
+        let scale = if sx < sy { sx } else { sy }
+        let nw = (w.to_f64() * scale).to_u32()
+        let nh = (h.to_f64() * scale).to_u32()
+        let safe_w = if nw == 0u32 { 1u32 } else { nw }
+        let safe_h = if nh == 0u32 { 1u32 } else { nh }
+        let r_opt: Option<image.Image> = try {
+            .Some(image.resize(decoded, safe_w, safe_h)?)
+        } catch {
+            _ => .None,
+        }
+        if r_opt is .Some(small) {
+            return .Some(DecodedImage {
+                width: small.w.to_u64(),
+                height: small.h.to_u64(),
+                rgba: small.pixels,
+            })
+        }
+    }
+    .Some(DecodedImage {
+        width: w,
+        height: h,
+        rgba: decoded.pixels,
+    })
+}
+
+pub fn resolve_font_path(filename: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let candidates: Vec<str> = []
+    candidates.push(std.path.join(std.path.join("assets", "fonts"), filename))
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        candidates.push(std.path.join(std.path.join(std.path.join(local_app, "Programs"), "lolalolxd"), std.path.join(std.path.join("assets", "fonts"), filename)))
+    }
+    for path in candidates {
+        let exists = try { std.sys.Fs.exists(path)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+pub fn load_local_asset_image(
+    filename: str,
+    max_w: u64,
+    max_h: u64,
+) -> Option<DecodedImage> needs { std.sys.Fs, std.sys.Env } {
+    let candidates: Vec<str> = []
+    candidates.push(std.path.join("assets", filename))
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        candidates.push(std.path.join(std.path.join(std.path.join(local_app, "Programs"), "lolalolxd"), std.path.join("assets", filename)))
+    }
+    for path in candidates {
+        let exists = try { std.sys.Fs.exists(path)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if bytes_opt is .Some(b) {
+                if decode_image_bytes(b.view_of(), max_w, max_h) is .Some(img) {
+                    return .Some(img)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn fetch_cached_image(
+    patch: str,
+    filename: str,
+    url: str,
+    max_w: u64,
+    max_h: u64,
+) -> Option<DecodedImage> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !ensure_asset_cached(patch, filename, url) {
+        return .None
+    }
+    let path = std.path.join(cache_img_dir(patch), filename)
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(b) = bytes_opt else { return .None }
+    decode_image_bytes(b.view_of(), max_w, max_h)
+}
+
+pub fn cache_img_dir(patch: str) -> str needs { std.sys.Env } {
+    std.path.join(cache_dir_for_patch(patch), "img")
+}
+
+pub fn ensure_asset_cached(
+    patch: str,
+    filename: str,
+    url: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if url.is_empty() || filename.is_empty() || !url.starts_with("https://") {
+        return false
+    }
+    let dir = cache_img_dir(patch)
+    let path = std.path.join(dir, filename)
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        return true
+    }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let cmd = std.sys.Command {
+        program: "C:\\Windows\\System32\\curl.exe",
+        args: ["-fsSL", "--proto", "=https", "--max-time", "12", "-o", path.clone(), url.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 14000000000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    res.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+pub fn fetch_icon_png_cached(
+    patch: str,
+    cache_key: str,
+    url: str,
+) -> Option<DecodedImage> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if url.is_empty() || !url.starts_with("https://") {
+        return .None
+    }
+    let dir = std.path.join(cache_dir_for_patch(patch), "img")
+    let safe = cache_key.replace(":", "_").replace("/", "_").replace("\\", "_")
+    let path = std.path.join(dir, "$safe.png")
+
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if bytes_opt is .Some(b) {
+            if decode_png(b.view_of()) is .Some(img) {
+                return .Some(img)
+            }
+        }
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let cmd = std.sys.Command {
+        program: "C:\\Windows\\System32\\curl.exe",
+        args: ["-fsSL", "--proto", "=https", "--max-time", "10", "-o", path.clone(), url.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 12000000000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    if !(res.status is std.sys.Exit.Code { code: 0u8 }) {
+        return .None
+    }
+    let dl_bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    decode_png(dl_bytes.view_of())
+}

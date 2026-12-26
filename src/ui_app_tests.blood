@@ -1,0 +1,667 @@
+namespace lolalolxd
+
+// Pure-Blood 3D math, state transitions, Command Palette, and headless UI draw tests (v0.4.0).
+
+test "3D math helpers and perspective projection sanity" {
+    let s0 = sin_f32(0.0)
+    let c0 = cos_f32(0.0)
+    assert s0 > -0.01 && s0 < 0.01
+    assert c0 > 0.99 && c0 < 1.01
+    let sq = sqrt_f32(9.0)
+    assert sq > 2.99 && sq < 3.01
+
+    let p = math.Vec3 { x: 0.5, y: 0.2, z: 0.0 }
+    let r = rot_y(p, 1.5707963)
+    assert r.z < -0.45 && r.z > -0.55
+
+    let (pt, dz) = project_3d(math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, 100.0, 100.0, 200.0, 4.0)
+    assert pt.x > 149.0 && pt.x < 151.0
+    assert dz > 3.9 && dz < 4.1
+}
+
+test "initial state, palette, motion, role/tier switching" {
+    let s = new_app_state()
+    assert s.tier == RankTier.EmeraldPlus
+    assert s.role == Role.Mid
+    assert s.selected_champ_id == 103
+    assert s.selected_enemy_id == 157
+    assert s.show_hud
+    assert s.hud_click_through
+    assert s.hud_avoid_game_ui
+    assert s.hud_show_level_up
+    assert !s.palette_open
+    assert s.active_tab == ActiveTab.Overview
+    assert s.motion_pref == ui.MotionPref.Full
+
+    app_update_pure(mut s, Msg.OpenPalette)
+    assert s.palette_open
+    app_update_pure(mut s, Msg.ClosePalette)
+    assert !s.palette_open
+
+    app_update_pure(mut s, Msg.SelectTier(RankTier.DiamondPlus))
+    assert s.tier == RankTier.DiamondPlus && s.needs_refresh
+
+    app_update_pure(mut s, Msg.SelectRole(0))
+    assert s.role == Role.Top && s.needs_refresh
+
+    app_update_pure(mut s, Msg.ExportRunes)
+    assert s.needs_export && s.surge_pulse > 0
+
+    app_update_pure(mut s, Msg.CycleMotionPref)
+    assert s.motion_pref == ui.MotionPref.Reduced
+    app_update_pure(mut s, Msg.CycleMotionPref)
+    assert s.motion_pref == ui.MotionPref.Instant
+    app_update_pure(mut s, Msg.CycleMotionPref)
+    assert s.motion_pref == ui.MotionPref.Full
+}
+
+test "headless draw renders all 5 pure-Blood 3D pages, palette overlay, and hud" {
+    let items: Map<u64, str> = Map.new()
+    items.insert(6655, "Malignance")
+    items.insert(3020, "Sorcerer's Shoes")
+    items.insert(3157, "Zhonya's Hourglass")
+    items.insert(1056, "Doran's Ring")
+
+    let s = new_app_state()
+    s.patch = "16.24.1"
+    s.catalog_loaded = true
+    s.catalog = StaticCatalog {
+        version: "16.24.1",
+        champions: [
+            ChampionInfo { id: 103, key: "Ahri", name: "Ahri", title: "the Nine-Tailed Fox" },
+            ChampionInfo { id: 157, key: "Yasuo", name: "Yasuo", title: "the Unforgiven" },
+        ],
+        items: items,
+    }
+    s.overview = .Some(ChampOverview {
+        stats: ChampionStats {
+            champion_id: 103,
+            champion_name: "Ahri",
+            play: 12000,
+            win_rate: 0.52,
+            pick_rate: 0.085,
+            ban_rate: 0.041,
+            rune_builds: [
+                RuneBuild {
+                    primary_style_id: 8100,
+                    sub_style_id: 8200,
+                    selected_perk_ids: [8112, 8139, 8140, 8106, 8226, 8210, 5005, 5008, 5001],
+                    play: 6000,
+                    pick_rate: 0.50,
+                    win_rate: 0.53,
+                },
+            ],
+            spell_builds: [SummonerSpellBuild { spell_ids: [4, 14], play: 8000, win_rate: 0.53 }],
+            core_items: [CoreItemBuild { item_ids: [6655, 3020, 3157], play: 4200, win_rate: 0.54 }],
+            starting_items: [CoreItemBuild { item_ids: [1056], play: 9000, win_rate: 0.52 }],
+            boots: [CoreItemBuild { item_ids: [3020], play: 8500, win_rate: 0.53 }],
+            skill_orders: [SkillOrder { order: ["Q", "W", "E"], play: 7000, win_rate: 0.53 }],
+        },
+        opgg_tier: 1,
+        opgg_rank: 3,
+        hard_counters: [CounterRow { opponent_champion_id: 157, opponent_name: "Yasuo", play: 1400, win_rate: 0.47 }],
+        best_matchups: [CounterRow { opponent_champion_id: 157, opponent_name: "Yasuo", play: 1500, win_rate: 0.53 }],
+    })
+    s.tier_list = [
+        TierListRow { champion_id: 103, role: Role.Mid, tier: 1, rank: 1, rank_prev: 3, play: 12000, win_rate: 0.52, pick_rate: 0.085, ban_rate: 0.041, weak_against: [157] },
+    ]
+    s.tier_list_loaded = true
+    s.matchup = .Some(MatchupAnalytics {
+        play: 1500, win: 795, win_rate: 0.53, lane_kill: 620, lane_death: 510,
+        lane_solo_kill: 420, kill: 12000, assist: 14000, death: 6000,
+        kill_contribution_rate: 0.58, verdict: "Skill Matchup", insight: "Play around charm cooldown.",
+    })
+    assert champ_key_by_name(s.catalog, "Ahri") == "Ahri"
+    assert champ_key_by_name(s.catalog, "yasuo") == "Yasuo"
+    assert champ_id_by_name(s.catalog, "Ahri") == 103
+    s.live_game = .Some(LiveGameState {
+        connected: true,
+        game_time: 642.0,
+        game_mode: "SWIFTPLAY",
+        active_champion_name: "Ahri",
+        current_gold: 1450.0,
+        players: [
+            LivePlayer { summoner_name: "Player1", champion_name: "Ahri", team: "ORDER", level: 10, kills: 3, deaths: 1, assists: 4, creep_score: 88, is_active_player: true },
+            LivePlayer { summoner_name: "Rival1", champion_name: "Yasuo", team: "CHAOS", level: 9, kills: 1, deaths: 3, assists: 1, creep_score: 72, is_dead: true, respawn_timer: 14.0 },
+        ],
+        objectives: [
+            ObjectiveTimer { name: "Dragon", alive: false, seconds_remaining: 185.0 },
+            ObjectiveTimer { name: "Baron", alive: true, seconds_remaining: 0.0 },
+        ],
+        events: [
+            LiveEvent { event_name: "ChampionKill", event_time: 312.0, killer_name: "Player1" },
+        ],
+    })
+    s.live_scouting_by_key.insert("ORDER:103", PlayerScouting {
+        team: "ORDER", champion_id: 103, rank_tier: "PLATINUM", rank_division: "I", rank_lp: 31, rank_queue: "SOLO",
+        recent_games: 10, recent_wins: 6, recent_kda: 3.5, recent_win_rate: 0.6, loaded: true,
+    })
+    s.live_scouting_by_key.insert("CHAOS:157", PlayerScouting {
+        team: "CHAOS", champion_id: 157, rank_tier: "GOLD", rank_division: "IV", rank_lp: 75, rank_queue: "SOLO",
+        recent_games: 8, recent_wins: 3, recent_kda: 1.75, recent_win_rate: 0.375, loaded: true,
+    })
+    s.show_hud = true
+
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.sh.window_with(WinId.Main, "lolalolxd", ui.app.WindowSpec { kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size { w: 1360.0, h: 840.0 } }, theme: ui.tokens.Theme.Dark })
+        r.sh.window_with(WinId.Hud, "Blood Live HUD", ui.app.WindowSpec { kind: ui.app.WindowKind.OverlayHud { size: ui.app.Size { w: 364.0, h: 236.0 }, ignores_mouse: true, level: ui.WindowLevel.Status }, theme: ui.tokens.Theme.Dark })
+        r.reconcile_windows()
+
+        if r.find_slot(WinId.Main) is .Some(ms) {
+            if move r.take_slot(ms) is .Some(lw) {
+                defer r.restore_slot(ms, move lw)
+                lw.session.set_motion(s.motion_pref)
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+                s.active_tab = ActiveTab.TierList
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+                s.active_tab = ActiveTab.Matchups
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+                s.active_tab = ActiveTab.Live
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+                s.active_tab = ActiveTab.Overlays
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+                s.active_tab = ActiveTab.Overview
+                s.palette_open = true
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+            }
+        }
+        if r.find_slot(WinId.Hud) is .Some(hs) {
+            if move r.take_slot(hs) is .Some(lw) {
+                defer r.restore_slot(hs, move lw)
+                app_draw(WinId.Hud, s, mut lw.session.scene.draft)
+            }
+        }
+    }
+}
+
+test "format_live_event_name and format_live_actor clean raw Riot identifiers" {
+    assert format_live_event_name("ChampionKill") == "Elimination"
+    assert format_live_event_name("TurretKilled") == "Turret Destroyed"
+    assert format_live_event_name("BaronKill") == "Baron Slain"
+    assert format_live_event_name("DragonKill") == "Dragon Slain"
+    assert format_live_event_name("CustomEvent") == "CustomEvent"
+
+    assert format_live_actor("Minion_T200L0S41N0276") == "Minion Wave"
+    assert format_live_actor("Turret_T1_C_05_A") == "Turret"
+    assert format_live_actor("SRU_Dragon_Infernal") == "Dragon"
+    assert format_live_actor("SRU_Baron") == "Baron Nashor"
+    assert format_live_actor("Faker") == "Faker"
+}
+
+test "compute_hud_telemetry computes KP%, recall readiness, CS/level diffs, and urgent objectives" {
+    let lg = LiveGameState {
+        connected: true,
+        game_time: 1200.0,
+        game_mode: "CLASSIC",
+        active_player_name: "Player1",
+        active_champion_name: "Ahri",
+        current_gold: 1500.0,
+        players: [
+            LivePlayer { summoner_name: "Player1", champion_name: "Ahri", team: "ORDER", position: "MIDDLE", level: 13, kills: 4, deaths: 1, assists: 2, creep_score: 160, is_active_player: true },
+            LivePlayer { summoner_name: "Ally2", champion_name: "LeeSin", team: "ORDER", position: "JUNGLE", level: 12, kills: 6, deaths: 2, assists: 3, creep_score: 110 },
+            LivePlayer { summoner_name: "Enemy1", champion_name: "Yasuo", team: "CHAOS", position: "MIDDLE", level: 12, kills: 2, deaths: 4, assists: 1, creep_score: 140 },
+        ],
+        objectives: [
+            ObjectiveTimer { name: "Dragon", spawn_time: 1230.0, alive: false, seconds_remaining: 30.0 },
+            ObjectiveTimer { name: "Baron", spawn_time: 1200.0, alive: true, seconds_remaining: 0.0 },
+        ],
+    }
+    let tel = compute_hud_telemetry(lg)
+    assert tel.kp_pct == 60
+    assert tel.recall_ready
+    assert tel.recall_label == "BUY READY"
+    assert tel.cs_diff == 20
+    assert tel.level_diff == 1
+    assert tel.dragon_urgent
+    assert tel.baron_alive
+    assert !tel.baron_urgent
+
+    // Test component & farm thresholds + average fallback when position is empty
+    let lg_no_pos = LiveGameState {
+        connected: true,
+        game_time: 600.0,
+        current_gold: 950.0,
+        players: [
+            LivePlayer { summoner_name: "Me", champion_name: "Twitch", team: "CHAOS", position: "", level: 7, kills: 1, deaths: 1, assists: 0, creep_score: 60, is_active_player: true },
+            LivePlayer { summoner_name: "E1", champion_name: "Ashe", team: "ORDER", position: "", level: 8, kills: 2, deaths: 0, assists: 0, creep_score: 80 },
+            LivePlayer { summoner_name: "E2", champion_name: "Lux", team: "ORDER", position: "", level: 6, kills: 0, deaths: 1, assists: 2, creep_score: 40 },
+        ],
+    }
+    let tel2 = compute_hud_telemetry(lg_no_pos)
+    assert !tel2.recall_ready
+    assert tel2.recall_label == "COMPONENT"
+    assert tel2.cs_diff == 0
+    assert tel2.level_diff == 0
+
+    let lg_low_gold = LiveGameState { connected: true, game_time: 300.0, current_gold: 400.0 }
+    let tel3 = compute_hud_telemetry(lg_low_gold)
+    assert !tel3.recall_ready
+    assert tel3.recall_label == "FARM"
+}
+
+test "apply_worker_event ignores stale generations and applies fresh updates" {
+    let s = new_app_state()
+    s.data_gen = 2
+    s.tier_list_gen = 2
+    s.loading = true
+
+    // Stale overview response must be ignored
+    apply_worker_event(mut s, WorkerEvent.OverviewReady { gen: 1, overview: ChampOverview { stats: ChampionStats { champion_id: 103 }, opgg_tier: 3 } })
+    assert s.overview.is_none()
+    assert s.loading
+
+    // Matching overview generation updates state and clears loading
+    apply_worker_event(mut s, WorkerEvent.OverviewReady { gen: 2, overview: ChampOverview { stats: ChampionStats { champion_id: 103 }, opgg_tier: 1 } })
+    assert s.overview is .Some(ov) && ov.opgg_tier == 1
+    assert !s.loading
+
+    // Stale tier list ignored, fresh tier list applied
+    let stale_rows: Vec<TierListRow> = [TierListRow { champion_id: 1, tier: 4 }]
+    apply_worker_event(mut s, WorkerEvent.TierListReady { gen: 1, rows: stale_rows })
+    assert !s.tier_list_loaded
+    let fresh_rows: Vec<TierListRow> = [TierListRow { champion_id: 103, tier: 1 }]
+    apply_worker_event(mut s, WorkerEvent.TierListReady { gen: 2, rows: fresh_rows })
+    assert s.tier_list_loaded
+    assert s.tier_list.len() == 1 && s.tier_list[0].champion_id == 103
+
+    // ImageReady inserts into img_cpu
+    let tiny = DecodedImage { width: 1, height: 1, rgba: [255u8, 0u8, 0u8, 255u8] }
+    apply_worker_event(mut s, WorkerEvent.ImageReady { tex_key: "test:pixel", img: tiny })
+    assert s.img_cpu.contains("test:pixel")
+}
+
+test "SetHudOpacity clamps range and SetHudAnchor updates state" {
+    let s = new_app_state()
+    assert s.hud_opacity_pct == 65
+    assert s.hud_anchor == HudAnchor.TopRight
+
+    app_update_pure(mut s, Msg.SetHudOpacity(10))
+    assert s.hud_opacity_pct == 15
+    app_update_pure(mut s, Msg.SetHudOpacity(99))
+    assert s.hud_opacity_pct == 98
+    app_update_pure(mut s, Msg.SetHudOpacity(80))
+    assert s.hud_opacity_pct == 80
+
+    app_update_pure(mut s, Msg.SetHudAnchor(HudAnchor.BottomLeft))
+    assert s.hud_anchor == HudAnchor.BottomLeft
+    app_update_pure(mut s, Msg.SetHudAnchor(HudAnchor.TopCenter))
+    assert s.hud_anchor == HudAnchor.TopCenter
+
+    app_update_pure(mut s, Msg.SelectBuildMode(BuildMode.Exotic))
+    assert s.build_mode == BuildMode.Exotic
+    app_update_pure(mut s, Msg.SelectBuildMode(BuildMode.AiCoach))
+    assert s.build_mode == BuildMode.AiCoach
+    assert !pal_field_id().is_none()
+}
+
+test "cover_dims and contain_dims preserve natural aspect ratio" {
+    let (cw, ch) = cover_dims(600.0, 200.0, 1215, 717)
+    assert cw >= 599.9 && cw <= 600.1
+    let cr = cw / ch
+    let nr = 1215.0 / 717.0
+    assert cr > nr - 0.01 && cr < nr + 0.01
+
+    let (kw, kh) = contain_dims(40.0, 40.0, 100, 50)
+    assert kw >= 39.9 && kw <= 40.1
+    assert kh >= 19.9 && kh <= 20.1
+}
+
+test "sort_tier_list_rows sorts by win, pick, and ban rate" {
+    let rows: Vec<TierListRow> = [
+        TierListRow { champion_id: 1, tier: 1, rank: 1, win_rate: 0.50, pick_rate: 0.12, ban_rate: 0.05 },
+        TierListRow { champion_id: 2, tier: 2, rank: 5, win_rate: 0.54, pick_rate: 0.04, ban_rate: 0.02 },
+        TierListRow { champion_id: 3, tier: 1, rank: 2, win_rate: 0.52, pick_rate: 0.08, ban_rate: 0.25 },
+    ]
+    let by_wr = sort_tier_list_rows(rows.view_of(), TierSort.WinRate)
+    assert by_wr[0].champion_id == 2
+    let by_pr = sort_tier_list_rows(rows.view_of(), TierSort.PickRate)
+    assert by_pr[0].champion_id == 1
+    let by_br = sort_tier_list_rows(rows.view_of(), TierSort.BanRate)
+    assert by_br[0].champion_id == 3
+}
+
+test "hud_window_size adapts tightly to visible sections" {
+    let s = new_app_state()
+    s.catalog_loaded = true
+    s.catalog = StaticCatalog {
+        version: "16.24.1",
+        champions: [ChampionInfo { id: 96, key: "KogMaw", name: "Kog'Maw" }],
+    }
+    s.overview = .Some(ChampOverview {
+        stats: ChampionStats {
+            champion_id: 96,
+            core_items: [CoreItemBuild { item_ids: [3124, 3085, 3153] }],
+            skill_orders: [SkillOrder { order: ["Q", "W", "E", "W", "W", "R", "W"] }],
+            skill_max_orders: [SkillOrder { order: ["W", "Q", "E"] }],
+        },
+    })
+    s.live_game = .Some(LiveGameState {
+        connected: true,
+        game_time: 1141.0,
+        game_mode: "SWIFTPLAY",
+        active_champion_name: "Kog'Maw",
+        active_level: 6,
+        ability_q_level: 1,
+        ability_w_level: 3,
+        ability_e_level: 1,
+        ability_r_level: 1,
+        objectives: [
+            ObjectiveTimer { name: "Elder", alive: true },
+            ObjectiveTimer { name: "Baron", alive: true },
+        ],
+    })
+    // 0 unspent skill points -> compact height 86.0 (48 bar + 38 items)
+    let (w1, h1) = hud_window_size(s)
+    assert w1 == 488.0
+    assert h1 == 86.0
+
+    // 1 unspent skill point -> expands to 124.0 (+38 level-up strip)
+    let lg2 = LiveGameState {
+        connected: true,
+        game_time: 1141.0,
+        game_mode: "SWIFTPLAY",
+        active_champion_name: "Kog'Maw",
+        active_level: 7,
+        ability_q_level: 1,
+        ability_w_level: 3,
+        ability_e_level: 1,
+        ability_r_level: 1,
+        objectives: [ObjectiveTimer { name: "Elder", alive: true }],
+    }
+    s.live_game = .Some(lg2)
+    let (_, h2) = hud_window_size(s)
+    assert h2 == 124.0
+
+    // Hiding pace, objectives, and items leaves header + level-up (86.0)
+    s.hud_show_pace = false
+    s.hud_show_objectives = false
+    s.hud_show_items = false
+    let (_, h3) = hud_window_size(s)
+    assert h3 == 86.0
+
+    // No unspent points and no items leaves ultra-compact single bar (48.0)
+    s.hud_show_level_up = false
+    let (_, h4) = hud_window_size(s)
+    assert h4 == 48.0
+}
+
+test "reset_hud_window_resources clears cached HUD handles and images" {
+    let s = new_app_state()
+    s.hud_host_handle = 42
+    s.hud_fonts_bound = true
+    s.hud_uploads_pending = true
+    let _ = s.hud_img_in_flight.insert("champ:KogMaw")
+    s.hud_textures.insert("champ:KogMaw", TexEntry { id: ui.ImageId.none(), w: 64, h: 64 })
+
+    reset_hud_window_resources(mut s)
+    assert s.hud_host_handle == 0
+    assert !s.hud_fonts_bound
+    assert !s.hud_uploads_pending
+    assert s.hud_img_in_flight.len() == 0
+    assert s.hud_textures.len() == 0
+}
+
+test "LcuAndLiveReady preserves live_game across transient misses and syncs champ and role" {
+    let s = new_app_state()
+    s.catalog_loaded = true
+    s.catalog = StaticCatalog {
+        version: "16.24.1",
+        champions: [
+            ChampionInfo { id: 103, key: "Ahri", name: "Ahri" },
+            ChampionInfo { id: 96, key: "KogMaw", name: "Kog'Maw" },
+            ChampionInfo { id: 222, key: "Jinx", name: "Jinx" },
+        ],
+    }
+    // Simulate prior champ select ID already set from an earlier game.
+    s.last_champ_select_id = 103
+    s.selected_champ_id = 103
+    s.role = Role.Mid
+
+    let lg = LiveGameState {
+        connected: true,
+        game_time: 120.0,
+        game_mode: "SWIFTPLAY",
+        active_champion_name: "Kog'Maw",
+        players: [
+            LivePlayer { summoner_name: "Me", champion_name: "Kog'Maw", team: "ORDER", position: "BOTTOM", is_active_player: true },
+            LivePlayer { summoner_name: "Opp", champion_name: "Jinx", team: "CHAOS", position: "BOTTOM" },
+        ],
+    }
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "InProgress", champ_select: .None, live_game: .Some(lg),
+    })
+    assert s.live_game.is_some()
+    assert s.selected_champ_id == 96
+    assert s.last_live_champ_id == 96
+    assert s.role == Role.Adc
+    assert s.selected_enemy_id == 222
+    assert s.live_miss_count == 0
+
+    // Two transient misses during InProgress keep live_game alive.
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "InProgress", champ_select: .None, live_game: .None,
+    })
+    assert s.live_game.is_some() && s.live_miss_count == 1
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "InProgress", champ_select: .None, live_game: .None,
+    })
+    assert s.live_game.is_some() && s.live_miss_count == 2
+
+    // Third consecutive miss clears live_game.
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "InProgress", champ_select: .None, live_game: .None,
+    })
+    assert s.live_game.is_none()
+    assert s.live_miss_count == 0
+    assert s.last_live_champ_id == 0
+
+    // EndOfGame phase clears immediately without waiting for 3 misses.
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "InProgress", champ_select: .None,
+        live_game: .Some(LiveGameState { connected: true, active_champion_name: "Kog'Maw" }),
+    })
+    assert s.live_game.is_some()
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "EndOfGame", champ_select: .None, live_game: .None,
+    })
+    assert s.live_game.is_none()
+    assert s.live_miss_count == 0
+}
+
+test "apply_worker_event stores and clears live scouting data" {
+    let s = new_app_state()
+    s.live_scouting_in_flight = true
+    s.pending_api_reqs = 1
+    let players: Vec<PlayerScouting> = [
+        PlayerScouting { team: "ORDER", champion_id: 103, position: "MIDDLE", rank_tier: "EMERALD", rank_division: "II", rank_lp: 50, rank_queue: "SOLO", recent_games: 10, recent_wins: 6, recent_kda: 3.2, recent_win_rate: 0.6, loaded: true },
+    ]
+    apply_worker_event(mut s, WorkerEvent.LiveScoutingReady { game_id: 42, players: players })
+    assert !s.live_scouting_in_flight
+    assert s.live_scouting_game_id == 42
+    assert s.live_scouting_by_key.contains("ORDER:103:MIDDLE")
+    assert s.live_scouting_by_key.contains("ORDER:103")
+
+    // Leaving live game clears scouting cache.
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None,
+        summoner_name: "",
+        phase: "None",
+        champ_select: .None,
+        live_game: .None,
+    })
+    assert s.live_scouting_game_id == 0
+    assert s.live_scouting_by_key.len() == 0
+}
+
+test "truncate_chars handles ASCII and multibyte UTF-8 safely" {
+    assert truncate_chars("ShortName", 20) == "ShortName"
+    assert truncate_chars("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 10) == "ABCDEFGHI…"
+    assert truncate_chars("不死鳥#00000", 5) == "不死鳥#…"
+    assert truncate_chars("不死鳥#00000", 20) == "不死鳥#00000"
+}
+
+test "MatchupHotkeyPreset maps Ctrl+X to Win32 MOD_CONTROL via cmd bit" {
+    let cx = MatchupHotkeyPreset.CtrlX
+    assert cx.vk_code() == 0x58u32
+    assert cx.mods().cmd
+    assert !cx.mods().ctrl
+    assert !cx.mods().shift
+    assert !cx.mods().opt
+
+    let ax = MatchupHotkeyPreset.AltX
+    assert ax.vk_code() == 0x58u32
+    assert ax.mods().opt
+    assert !ax.mods().cmd
+
+    let csx = MatchupHotkeyPreset.CtrlShiftX
+    assert csx.vk_code() == 0x58u32
+    assert csx.mods().cmd && csx.mods().shift
+
+    let f9 = MatchupHotkeyPreset.F9
+    assert f9.vk_code() == 0x78u32
+    assert !f9.mods().cmd && !f9.mods().shift && !f9.mods().opt
+}
+
+test "matchup overlay state transitions, auto-close on match end, and resource reset" {
+    let s = new_app_state()
+    assert s.matchup_overlay_enabled
+    assert !s.matchup_overlay_open
+    assert s.matchup_hotkey == MatchupHotkeyPreset.CtrlX
+    assert s.matchup_hotkey_ingame_only
+
+    app_update_pure(mut s, Msg.ToggleMatchupOverlay)
+    assert s.matchup_overlay_open
+    app_update_pure(mut s, Msg.SetMatchupHotkey(MatchupHotkeyPreset.F9))
+    assert s.matchup_hotkey == MatchupHotkeyPreset.F9
+
+    // Match ending closes matchup overlay automatically.
+    s.live_game = .Some(LiveGameState { connected: true, active_champion_name: "Ashe" })
+    apply_worker_event(mut s, WorkerEvent.LcuAndLiveReady {
+        creds: .None, summoner_name: "", phase: "EndOfGame", champ_select: .None, live_game: .None,
+    })
+    assert !s.matchup_overlay_open
+
+    // Disabling overlay prevents toggle and resets open state.
+    app_update_pure(mut s, Msg.ToggleMatchupOverlay)
+    assert s.matchup_overlay_open
+    app_update_pure(mut s, Msg.ToggleMatchupOverlayEnabled)
+    assert !s.matchup_overlay_enabled
+    assert !s.matchup_overlay_open
+    app_update_pure(mut s, Msg.ToggleMatchupOverlay)
+    assert !s.matchup_overlay_open
+
+    // Resource reset clears matchup overlay handles and textures.
+    s.matchup_host_handle = 99
+    s.matchup_fonts_bound = true
+    s.matchup_uploads_pending = true
+    let _ = s.matchup_img_in_flight.insert("champ:Ashe")
+    s.matchup_textures.insert("champ:Ashe", TexEntry { id: ui.ImageId.none(), w: 64, h: 64 })
+    reset_matchup_window_resources(mut s)
+    assert s.matchup_host_handle == 0
+    assert !s.matchup_fonts_bound
+    assert !s.matchup_uploads_pending
+    assert s.matchup_img_in_flight.len() == 0
+    assert s.matchup_textures.len() == 0
+}
+
+test "headless draw renders MatchupOverlay window cleanly" {
+    let s = new_app_state()
+    s.catalog_loaded = true
+    s.live_game = .Some(seed_qa_live_game())
+    seed_qa_live_scouting(mut s)
+    s.matchup = .Some(MatchupAnalytics {
+        play: 1500, win: 795, win_rate: 0.53,
+        lane_solo_kill: 420, enemy_lane_solo_kill: 380,
+        first_tower_secs: 840, verdict: "Skill Matchup", insight: "Track enemy flash.",
+    })
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.sh.window_with(
+            WinId.MatchupOverlay,
+            "Blood Matchup Overlay",
+            ui.app.WindowSpec {
+                kind: ui.app.WindowKind.OverlayHud {
+                    size: ui.app.Size { w: 1480.0, h: 820.0 },
+                    ignores_mouse: true,
+                    level: ui.WindowLevel.Status,
+                },
+                theme: ui.tokens.Theme.Dark,
+            },
+        )
+        r.reconcile_windows()
+        if r.find_slot(WinId.MatchupOverlay) is .Some(ms) {
+            if move r.take_slot(ms) is .Some(lw) {
+                defer r.restore_slot(ms, move lw)
+                app_draw(WinId.MatchupOverlay, s, mut lw.session.scene.draft)
+            }
+        }
+    }
+}
+
+test "hotkey_combo_matches and step_hotkey_edge" {
+    assert hotkey_combo_matches(MatchupHotkeyPreset.CtrlX, true, false, false, true, false)
+    assert !hotkey_combo_matches(MatchupHotkeyPreset.CtrlX, true, true, false, true, false)
+    assert !hotkey_combo_matches(MatchupHotkeyPreset.CtrlX, false, false, true, true, false)
+    assert hotkey_combo_matches(MatchupHotkeyPreset.AltX, false, false, true, true, false)
+    assert hotkey_combo_matches(MatchupHotkeyPreset.CtrlShiftX, true, true, false, true, false)
+    assert hotkey_combo_matches(MatchupHotkeyPreset.F9, false, false, false, false, true)
+    assert !hotkey_combo_matches(MatchupHotkeyPreset.F9, true, false, false, false, true)
+
+    let was_down = false
+    assert !step_hotkey_edge(false, true, mut was_down)
+    assert !was_down
+    assert step_hotkey_edge(true, true, mut was_down)
+    assert was_down
+    // Holding the key does not re-trigger.
+    assert !step_hotkey_edge(true, true, mut was_down)
+    assert was_down
+    // Releasing resets edge trigger.
+    assert !step_hotkey_edge(true, false, mut was_down)
+    assert !was_down
+    assert step_hotkey_edge(true, true, mut was_down)
+}
+
+test "headless draw renders dynamic champ select view in Live Match tab" {
+    let s = new_app_state()
+    s.patch = "16.24.1"
+    s.catalog_loaded = true
+    s.catalog = StaticCatalog {
+        version: "16.24.1",
+        champions: [
+            ChampionInfo { id: 103, key: "Ahri", name: "Ahri", title: "the Nine-Tailed Fox" },
+            ChampionInfo { id: 157, key: "Yasuo", name: "Yasuo", title: "the Unforgiven" },
+            ChampionInfo { id: 64, key: "LeeSin", name: "Lee Sin", title: "the Blind Monk" },
+        ],
+    }
+    s.selected_champ_id = 103
+    s.selected_enemy_id = 157
+    s.active_tab = ActiveTab.Live
+    s.live_game = .None
+    s.champ_select = .Some(ChampSelectState {
+        active: true,
+        local_cell_id: 0,
+        my_champion_id: 103,
+        my_role: Role.Mid,
+        ally_champion_ids: [103, 64],
+        enemy_champion_ids: [157],
+        banned_champion_ids: [64],
+        phase: "BAN_PICK",
+    })
+    s.hud_opacity_pct = 20
+
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<WinId, Msg>()
+        defer r.close()
+        r.sh.window_with(WinId.Main, "lolalolxd", ui.app.WindowSpec { kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size { w: 1360.0, h: 840.0 } }, theme: ui.tokens.Theme.Dark })
+        r.reconcile_windows()
+        if r.find_slot(WinId.Main) is .Some(ms) {
+            if move r.take_slot(ms) is .Some(lw) {
+                defer r.restore_slot(ms, move lw)
+                app_draw(WinId.Main, s, mut lw.session.scene.draft)
+            }
+        }
+    }
+}

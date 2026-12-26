@@ -1,0 +1,268 @@
+namespace lolalolxd
+
+// HTTP transport layers: LiveCurl (via Windows curl.exe) and MockTransport (offline tests).
+
+pub fn is_local_url(url: str) -> bool {
+    url.starts_with("https://127.0.0.1") ||
+    url.starts_with("http://127.0.0.1") ||
+    url.starts_with("https://localhost") ||
+    url.starts_with("http://localhost")
+}
+
+pub fn build_curl_args(req: HttpRequest, body_file: Option<str>) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("-sS")
+    args.push("--max-time")
+    let timeout = if req.timeout_secs == 0 { 15 } else { req.timeout_secs }
+    args.push(std.text.show(timeout))
+    args.push("-X")
+    args.push(req.method.as_str())
+
+    // Only permit -k for local Riot API HTTPS endpoints.
+    if req.insecure_local && is_local_url(req.url) {
+        args.push("-k")
+    }
+
+    if req.basic_auth is .Some(auth) {
+        args.push("-u")
+        args.push(auth.clone())
+    }
+
+    for h in req.headers {
+        let (k, v) = h
+        args.push("-H")
+        args.push("$k: $v")
+    }
+
+    if body_file is .Some(path) {
+        args.push("--data-binary")
+        args.push("@$path")
+    }
+
+    args.push("-w")
+    args.push("\n%{http_code}")
+    args.push(req.url.clone())
+    args
+}
+
+pub fn parse_curl_output(raw: str) -> HttpResponse fails { HttpError } {
+    // Find the final newline separating response body from the status code written by -w "\n%{http_code}".
+    let n = raw.len()
+    if n == 0 {
+        fail HttpError {
+            kind: HttpErrorKind.Network,
+            message: "empty curl output",
+        }
+    }
+
+    let last_nl: Option<u64> = .None
+    loop (pos: u64 = 0) {
+        let found = try { raw.find_from("\n", pos)? } catch { NotFound { .. } => { break } }
+        last_nl = .Some(found)
+        continue(found + 1)
+    }
+
+    let (body, status_text) = match last_nl {
+        .Some(idx) => {
+            let b = raw[0..idx].clone()
+            let s = raw[idx + 1..n].trim()
+            (b, s)
+        },
+        .None => ("", raw.trim()),
+    }
+
+    let code = try { std.num.parse_u64(status_text)? } catch {
+        Malformed { .. } => {
+            fail HttpError {
+                kind: HttpErrorKind.Network,
+                message: "invalid HTTP status from curl: '$status_text'",
+            }
+        },
+        std.Overflow { .. } => {
+            fail HttpError {
+                kind: HttpErrorKind.Network,
+                message: "HTTP status overflow from curl: '$status_text'",
+            }
+        },
+    }
+
+    HttpResponse {
+        status: code,
+        body: body,
+    }
+}
+
+fn temp_body_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "."
+    std.path.join(base, "lolalolxd_req_body.tmp")
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub layer LiveCurl: HttpTransport needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        if req.url.is_empty() {
+            fail HttpError {
+                kind: HttpErrorKind.InvalidRequest,
+                message: "request URL is empty",
+            }
+        }
+
+        let has_body = !req.body.is_empty()
+        let body_path: Option<str> = .None
+        if has_body {
+            let p = temp_body_path()
+            let bytes = std.bytes.of_str(req.body)
+            try { std.sys.Fs.write(p, bytes)? } catch {
+                std.sys.IoError { path, kind } => {
+                    fail HttpError {
+                        kind: HttpErrorKind.Io,
+                        message: "failed to write request body temp file: $path",
+                    }
+                },
+            }
+            body_path = .Some(p)
+        }
+        defer {
+            if body_path is .Some(p) {
+                remove_quiet(p)
+            }
+        }
+
+        let args = build_curl_args(req, body_path)
+        let cmd = std.sys.Command {
+            program: r"C:\Windows\System32\curl.exe",
+            args: args,
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: (if req.timeout_secs == 0 { 15 } else { req.timeout_secs } + 5) * 1000000000,
+        }
+
+        let out = try { std.sys.Process.run(cmd)? } catch {
+            std.sys.IoError { kind, path } => {
+                let err_kind = if kind == std.sys.IoKind.TimedOut {
+                    HttpErrorKind.Timeout
+                } else {
+                    HttpErrorKind.Network
+                }
+                fail HttpError {
+                    kind: err_kind,
+                    message: "curl io error on $path",
+                }
+            },
+            std.sys.Nonzero { output } => {
+                fail HttpError {
+                    kind: HttpErrorKind.Network,
+                    message: "curl failed: ${output.stderr.trim()}",
+                }
+            },
+        }
+
+        parse_curl_output(out.stdout)?
+    }
+}
+
+pub struct MockRoute {
+    pub method: Option<HttpMethod> = .None,
+    pub url_match: str,
+    pub exact: bool = false,
+    pub status: u64 = 200,
+    pub body: str = "",
+    pub error: Option<HttpError> = .None,
+}
+
+pub fn MockRoute.get(url_contains: str, status: u64, body: str) -> MockRoute {
+    MockRoute {
+        method: .Some(HttpMethod.Get),
+        url_match: url_contains.clone(),
+        exact: false,
+        status: status,
+        body: body.clone(),
+        error: .None,
+    }
+}
+
+pub fn MockRoute.any(url_contains: str, status: u64, body: str) -> MockRoute {
+    MockRoute {
+        method: .None,
+        url_match: url_contains.clone(),
+        exact: false,
+        status: status,
+        body: body.clone(),
+        error: .None,
+    }
+}
+
+pub fn MockRoute.exact(method: HttpMethod, url: str, status: u64, body: str) -> MockRoute {
+    MockRoute {
+        method: .Some(method),
+        url_match: url.clone(),
+        exact: true,
+        status: status,
+        body: body.clone(),
+        error: .None,
+    }
+}
+
+pub fn MockRoute.fail_with(url_contains: str, err: HttpError) -> MockRoute {
+    MockRoute {
+        method: .None,
+        url_match: url_contains.clone(),
+        exact: false,
+        status: 0,
+        body: "",
+        error: .Some(HttpError {
+            kind: err.kind,
+            message: err.message.clone(),
+            status: err.status,
+        }),
+    }
+}
+
+pub fn match_mock_route(routes: [MockRoute], req: HttpRequest) -> HttpResponse fails { HttpError } {
+    for r in routes {
+        let method_ok = match r.method {
+            .None => true,
+            .Some(m) => m == req.method,
+        }
+        if !method_ok {
+            continue
+        }
+        let url_ok = if r.exact {
+            req.url == r.url_match
+        } else {
+            req.url.contains(r.url_match)
+        }
+        if url_ok {
+            match r.error {
+                .Some(e) => {
+                    fail HttpError {
+                        kind: e.kind,
+                        message: e.message.clone(),
+                        status: e.status,
+                    }
+                },
+                .None => {
+                    return HttpResponse {
+                        status: r.status,
+                        body: r.body.clone(),
+                    }
+                },
+            }
+        }
+    }
+    fail HttpError {
+        kind: HttpErrorKind.HttpStatus,
+        message: "no mock route matched ${req.method.as_str()} ${req.url}",
+        status: 404,
+    }
+}
+
+pub layer MockTransport(routes: Vec<MockRoute>): HttpTransport {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        match_mock_route(routes.view_of(), req)?
+    }
+}

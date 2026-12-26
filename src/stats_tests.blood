@@ -1,0 +1,464 @@
+namespace lolalolxd
+
+// Unit tests for OP.GG champion stats and head-to-head matchup analytics.
+
+fn ahri_overview_fixture() -> str {
+    """
+    {
+      "data": {
+        "summary": {
+          "average_stats": {
+            "play": 148200,
+            "win_rate": 0.5135,
+            "pick_rate": 0.089,
+            "ban_rate": 0.061,
+            "tier": 1,
+            "rank": 3
+          }
+        },
+        "runes": [
+          {
+            "primary_page_id": 8100,
+            "secondary_page_id": 8200,
+            "primary_rune_ids": [8112, 8126, 8138, 8106],
+            "secondary_rune_ids": [8226, 8210],
+            "stat_mod_ids": [5005, 5008, 5001],
+            "play": 95000,
+            "win": 48925,
+            "pick_rate": 0.641
+          },
+          {
+            "primary_page_id": 8200,
+            "secondary_page_id": 8300,
+            "primary_rune_ids": [8214, 8226, 8210, 8237],
+            "secondary_rune_ids": [8345, 8347],
+            "stat_mod_ids": [5005, 5008, 5001],
+            "play": 28000,
+            "win": 14700,
+            "pick_rate": 0.189
+          },
+          {
+            "primary_page_id": 8100,
+            "secondary_page_id": 8300,
+            "primary_rune_ids": [8128, 8139, 8138, 8135],
+            "secondary_rune_ids": [8304, 8345],
+            "stat_mod_ids": [5008, 5008, 5001],
+            "play": 12,
+            "win": 12,
+            "pick_rate": 0.0001
+          }
+        ],
+        "summoner_spells": [
+          {
+            "ids": [4, 14],
+            "play": 112000,
+            "win": 57680,
+            "pick_rate": 0.756
+          }
+        ],
+        "core_items": [
+          {
+            "ids": [6657, 4645, 3157],
+            "play": 64000,
+            "win": 34240,
+            "pick_rate": 0.432
+          }
+        ],
+        "starter_items": [
+          {
+            "ids": [1056, 2003, 2003],
+            "play": 130000,
+            "win": 66950,
+            "pick_rate": 0.877
+          }
+        ],
+        "boots": [
+          {
+            "ids": [3020],
+            "play": 118000,
+            "win": 61000,
+            "pick_rate": 0.796
+          }
+        ],
+        "skill_masteries": [
+          {
+            "ids": ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"],
+            "play": 84000,
+            "win": 43680,
+            "pick_rate": 0.567
+          }
+        ]
+      }
+    }
+    """
+}
+
+fn ahri_counters_fixture() -> str {
+    """
+    {
+      "data": [
+        { "champion_id": 157, "play": 6200, "win": 2914 },
+        { "champion_id": 238, "play": 5400, "win": 2862 },
+        { "champion_id": 134, "play": 4100, "win": 1968 },
+        { "champion_id": 91, "play": 2000, "win": 1090 },
+        { "champion_id": 999, "play": 25, "win": 2 }
+      ]
+    }
+    """
+}
+
+fn ahri_vs_yasuo_fixture() -> str {
+    """
+    {
+      "meta": {
+        "version": "15.10"
+      },
+      "data": [
+        {
+          "champion_id": 103,
+          "play": 6200,
+          "win": 2914,
+          "lane_kill": 21,
+          "lane_death": 26,
+          "lane_solo_kill": 3,
+          "kill": 6,
+          "assist": 8,
+          "death": 5,
+          "kill_contribution_rate": 0.52,
+          "damage_dealt": 24500,
+          "damage_taken": 21000,
+          "first_tower_secs": 870,
+          "total_lane_tower_kills": 2,
+          "turret_plate_destroy": 1
+        },
+        {
+          "champion_id": 157,
+          "play": 6200,
+          "win": 3286,
+          "lane_kill": 26,
+          "lane_death": 21,
+          "lane_solo_kill": 6,
+          "kill": 7,
+          "assist": 6,
+          "death": 6,
+          "kill_contribution_rate": 0.49,
+          "damage_dealt": 26000,
+          "damage_taken": 23500,
+          "first_tower_secs": 825,
+          "total_lane_tower_kills": 3,
+          "turret_plate_destroy": 3
+        }
+      ]
+    }
+    """
+}
+
+fn near(a: f64, b: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff < 0.001
+}
+
+test "format_pct and format_mmss" {
+    assert format_pct(0.5135) == "51.4%"
+    assert format_pct(0.5) == "50.0%"
+    assert format_pct(0.0) == "0.0%"
+    assert format_pct(-0.0324) == "-3.2%"
+    assert format_pct(1.0) == "100.0%"
+
+    assert format_mmss(825) == "13:45"
+    assert format_mmss(65) == "1:05"
+    assert format_mmss(9) == "0:09"
+    assert format_mmss(0) == "0:00"
+}
+
+test "stats parse_opgg_champion_stats Ahri overview" {
+    let ov_opt: Option<ChampOverview> = try {
+        .Some(parse_opgg_champion_stats(
+            ahri_overview_fixture(),
+            103,
+            Role.Mid,
+            RankTier.EmeraldPlus,
+            "15.10",
+        )?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ov) = ov_opt else {
+        assert false
+        return
+    }
+    assert ov.opgg_tier == 1
+    assert ov.opgg_rank == 3
+    assert ov.stats.champion_id == 103
+    assert ov.stats.patch == "15.10"
+    assert ov.stats.play == 148200
+    assert near(ov.stats.win_rate, 0.5135)
+    assert near(ov.stats.pick_rate, 0.089)
+    assert near(ov.stats.ban_rate, 0.061)
+    assert ov.stats.rune_builds.len() == 3
+
+    let r0 = ov.stats.rune_builds[0]
+    assert r0.primary_style_id == 8100
+    assert r0.sub_style_id == 8200
+    assert r0.selected_perk_ids.len() == 9
+    assert r0.selected_perk_ids[0] == 8112
+    assert r0.selected_perk_ids[4] == 8226
+    assert r0.selected_perk_ids[6] == 5005
+    assert r0.selected_perk_ids[8] == 5001
+    assert near(r0.win_rate, 0.515)
+
+    assert ov.stats.spell_builds.len() == 1
+    assert ov.stats.spell_builds[0].spell_ids.len() == 2
+    assert ov.stats.core_items.len() == 1
+    assert ov.stats.core_items[0].item_ids.len() == 3
+    assert ov.stats.starting_items.len() == 1
+    assert ov.stats.boots.len() == 1
+    assert ov.stats.skill_orders.len() == 1
+    assert ov.stats.skill_orders[0].order.len() == 15
+    assert ov.stats.skill_orders[0].order[0] == "Q"
+}
+
+test "parse_opgg_counters and split_matchups" {
+    let rows_opt: Option<Vec<CounterRow>> = try {
+        .Some(parse_opgg_counters(ahri_counters_fixture())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(rows) = rows_opt else {
+        assert false
+        return
+    }
+    assert rows.len() == 5
+    assert rows[0].opponent_champion_id == 157
+    assert near(rows[0].win_rate, 0.47)
+    assert near(rows[0].lane_delta, -0.03)
+
+    let (hard, best) = split_matchups(rows, 100)
+    // Low-sample row 999 (25 games) filtered out because 4 rows >= 100.
+    assert hard.len() == 4
+    assert best.len() == 4
+    assert hard[0].opponent_champion_id == 157
+    assert hard[1].opponent_champion_id == 134
+    assert best[0].opponent_champion_id == 91
+    assert best[1].opponent_champion_id == 238
+
+    // Fallback when fewer than 3 meet min_games.
+    let small: Vec<CounterRow> = [
+        CounterRow { opponent_champion_id: 1, play: 10, win: 4, win_rate: 0.4, lane_delta: -0.1 },
+        CounterRow { opponent_champion_id: 2, play: 20, win: 12, win_rate: 0.6, lane_delta: 0.1 },
+    ]
+    let (h2, b2) = split_matchups(small, 500)
+    assert h2.len() == 2
+    assert h2[0].opponent_champion_id == 1
+    assert b2[0].opponent_champion_id == 2
+}
+
+test "stats select_best_rune_build filters low sample" {
+    let ov_opt: Option<ChampOverview> = try {
+        .Some(parse_opgg_champion_stats(
+            ahri_overview_fixture(),
+            103,
+            Role.Mid,
+            RankTier.EmeraldPlus,
+            "15.10",
+        )?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ov) = ov_opt else {
+        assert false
+        return
+    }
+    let by_wr = select_best_rune_build(ov.stats.rune_builds.view_of(), true)
+    assert by_wr is .Some(_)
+    if by_wr is .Some(b1) {
+        // 12-game 100% WR meme page must be filtered out; 28k-game 52.5% WR page wins.
+        assert b1.primary_style_id == 8200
+        assert b1.play == 28000
+    }
+
+    let by_pr = select_best_rune_build(ov.stats.rune_builds.view_of(), false)
+    assert by_pr is .Some(_)
+    if by_pr is .Some(b2) {
+        assert b2.primary_style_id == 8100
+        assert b2.play == 95000
+    }
+
+    let empty: Vec<RuneBuild> = []
+    assert select_best_rune_build(empty.view_of(), true).is_none()
+}
+
+test "stats parse_opgg_matchup_analytics Ahri vs Yasuo" {
+    let m_opt: Option<MatchupAnalytics> = try {
+        .Some(parse_opgg_matchup_analytics(
+            ahri_vs_yasuo_fixture(),
+            103,
+            157,
+            Role.Mid,
+            RankTier.EmeraldPlus,
+        )?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(m) = m_opt else {
+        assert false
+        return
+    }
+    assert m.version == "15.10"
+    assert m.champion_id == 103
+    assert m.enemy_champion_id == 157
+    assert m.play == 6200
+    assert m.win == 2914
+    assert near(m.win_rate, 0.47)
+    assert m.lane_solo_kill == 3
+    assert m.enemy_lane_solo_kill == 6
+    assert m.first_tower_secs == 870
+    assert m.enemy_first_tower_secs == 825
+    assert m.damage_dealt == 24500
+    assert m.damage_taken == 21000
+    assert m.turret_plate_destroy == 1
+    assert m.enemy_turret_plate_destroy == 3
+    assert m.verdict == "Hard Counter"
+    assert m.insight.contains("solo kill")
+    assert m.insight.contains("14:30")
+}
+
+test "parse_opgg_matchup_resilient_nulls" {
+    let json = """
+    {
+      "data": [
+        { "champion_id": 103, "play": 1000, "win": 510, "first_tower_secs": null, "damage_dealt": null },
+        { "champion_id": 157, "play": 1000, "win": 490 }
+      ]
+    }
+    """
+    let m_opt: Option<MatchupAnalytics> = try {
+        .Some(parse_opgg_matchup_analytics(json, 103, 157, Role.Mid, RankTier.EmeraldPlus)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(m) = m_opt else {
+        assert false
+        return
+    }
+    assert near(m.win_rate, 0.51)
+    assert m.verdict == "Slightly Favored"
+    assert m.first_tower_secs == 0
+    assert m.damage_dealt == 0
+}
+
+test "fetch_champion_overview and matchup mocked" {
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/counters/157", 200, ahri_vs_yasuo_fixture()),
+        MockRoute.get("/counters?tier=", 200, ahri_counters_fixture()),
+        MockRoute.get("/ranked/103/mid?tier=emerald_plus", 200, ahri_overview_fixture()),
+    ]
+    provide { MockTransport(routes) } {
+        let ov_opt: Option<ChampOverview> = try {
+            .Some(fetch_champion_overview("15.10", 103, Role.Mid, RankTier.EmeraldPlus)?)
+        } catch {
+            HttpError { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(ov) = ov_opt else {
+            assert false
+            return
+        }
+        assert ov.stats.counters.len() == 5
+        assert ov.hard_counters.len() == 4
+        assert ov.best_matchups.len() == 4
+        assert ov.hard_counters[0].opponent_champion_id == 157
+        assert ov.best_matchups[0].opponent_champion_id == 91
+
+        let m_opt: Option<MatchupAnalytics> = try {
+            .Some(fetch_matchup_analytics(103, Role.Mid, 157, RankTier.EmeraldPlus)?)
+        } catch {
+            HttpError { .. } => .None,
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(m) = m_opt else {
+            assert false
+            return
+        }
+        assert m.verdict == "Hard Counter"
+        assert m.version == "15.10"
+    }
+}
+
+test "parse_opgg_tier_list sorts by tier and rank and filters by role" {
+    let fixture = """
+    {"data":[
+        {"id":103,"positions":[
+            {"name":"MID","stats":{"play":12000,"win_rate":0.515,"pick_rate":0.09,"ban_rate":0.04,"kda":2.9,"tier_data":{"tier":1,"rank":2,"rank_prev":4}},"counters":[{"champion_id":157},{"champion_id":238}]}
+        ]},
+        {"id":86,"positions":[
+            {"name":"TOP","stats":{"play":18000,"win_rate":0.522,"pick_rate":0.07,"ban_rate":0.05,"kda":1.8,"tier_data":{"tier":1,"rank":1,"rank_prev":1}},"counters":[{"champion_id":10}]}
+        ]},
+        {"id":157,"positions":[
+            {"name":"MID","stats":{"play":9000,"win_rate":0.495,"pick_rate":0.11,"ban_rate":0.15,"kda":1.9,"tier_data":{"tier":2,"rank":10,"rank_prev":8}},"counters":[{"champion_id":103}]}
+        ]}
+    ]}
+    """
+    let rows = parse_opgg_tier_list(fixture)?
+    assert rows.len() == 3
+    assert rows[0].champion_id == 86 && rows[0].role == Role.Top && rows[0].tier == 1 && rows[0].rank == 1
+    assert rows[1].champion_id == 103 && rows[1].role == Role.Mid && rows[1].weak_against.len() == 2
+    assert rows[2].champion_id == 157 && rows[2].tier == 2
+
+    let mids = filter_tier_list(rows.view_of(), .Some(Role.Mid))
+    assert mids.len() == 2
+    assert mids[0].champion_id == 103
+}
+
+test "stats parses level skills, last_items, and game_lengths" {
+    let fixture = """
+    {
+      "data": {
+        "summary": { "average_stats": { "play": 1000, "win_rate": 0.51, "tier": 1, "rank": 2 } },
+        "skills": [
+          { "order": ["W","Q","E","Q","Q","R","Q","W","Q","W","R","W","W","E","E"], "play": 500, "win": 290, "pick_rate": 0.5 }
+        ],
+        "skill_masteries": [
+          { "ids": ["Q","W","E"], "play": 900, "win": 480, "pick_rate": 0.9 }
+        ],
+        "last_items": [
+          { "ids": [3118], "play": 600, "win": 310, "pick_rate": 0.6 },
+          { "ids": [4645], "play": 400, "win": 212, "pick_rate": 0.4 }
+        ],
+        "game_lengths": [
+          { "game_length": 0, "rate": 0.505, "rank": 20 },
+          { "game_length": 25, "rate": 0.520, "rank": 7 },
+          { "game_length": 40, "rate": 0.504, "rank": 19 }
+        ]
+      }
+    }
+    """
+    let ov = parse_opgg_champion_stats(fixture, 103, Role.Mid, RankTier.EmeraldPlus, "16.24.1")?
+    assert ov.stats.skill_orders.len() == 1
+    assert ov.stats.skill_orders[0].order.len() == 15
+    assert ov.stats.skill_orders[0].order[0] == "W"
+    assert ov.stats.skill_max_orders.len() == 1
+    assert ov.stats.skill_max_orders[0].order.len() == 3
+    assert ov.stats.last_items.len() == 2
+    assert ov.stats.last_items[0].item_ids[0] == 3118
+    assert ov.stats.game_lengths.len() == 3
+    assert ov.stats.game_lengths[1].minute == 25
+    assert near(ov.stats.game_lengths[1].win_rate, 0.520)
+}
+
+test "build_matchup_insight uses per-game rates for large sample totals" {
+    let fixture = """
+    {
+      "data": [
+        { "champion_id": 103, "play": 10000, "win": 5030, "lane_solo_kill": 7808, "damage_dealt": 24000, "damage_taken": 20000 },
+        { "champion_id": 157, "play": 10000, "win": 4970, "lane_solo_kill": 8660 }
+      ]
+    }
+    """
+    let m = parse_opgg_matchup_analytics(fixture, 103, 157, Role.Mid, RankTier.EmeraldPlus)?
+    assert !m.insight.contains("7808")
+    assert !m.insight.contains("8660")
+    assert m.insight.contains("0.78")
+    assert m.insight.contains("0.87")
+    assert m.insight.contains("1.20x")
+}

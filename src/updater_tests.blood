@@ -1,0 +1,131 @@
+namespace lolalolxd
+
+// Deterministic offline unit tests for the native Blood automatic updater.
+
+test "parse_semver and is_newer_version" {
+    assert parse_semver("0.1.0") == .Some(SemVer { major: 0, minor: 1, patch: 0 })
+    assert parse_semver("v1.2.3") == .Some(SemVer { major: 1, minor: 2, patch: 3 })
+    assert parse_semver("V2.10.4-rc1+build7") == .Some(SemVer { major: 2, minor: 10, patch: 4 })
+    assert parse_semver("1.2").is_none()
+    assert parse_semver("invalid").is_none()
+
+    assert is_newer_version("0.2.0", "0.1.0")
+    assert is_newer_version("v1.0.0", "0.9.9")
+    assert is_newer_version("0.1.1", "0.1.0")
+    assert !is_newer_version("0.1.0", "0.1.0")
+    assert !is_newer_version("0.0.9", "0.1.0")
+}
+
+test "is_allowed_update_url enforces HTTPS or localhost" {
+    assert is_allowed_update_url("https://github.com/org/repo/releases/latest")
+    assert is_allowed_update_url("http://127.0.0.1:8080/manifest.json")
+    assert is_allowed_update_url("http://localhost:3000/manifest.json")
+    assert !is_allowed_update_url("http://example.com/manifest.json")
+    assert !is_allowed_update_url("ftp://example.com/app.exe")
+    assert !is_allowed_update_url("")
+}
+
+test "sha256_hex and verify_sha256 match standard vectors" {
+    let empty: [u8] = []
+    assert sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc = std.bytes.of_str("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert verify_sha256(abc.view_of(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !verify_sha256(abc.view_of(), "0000")
+}
+
+test "parse_update_manifest handles direct JSON and GitHub Releases API" {
+    let direct = """
+    {"version":"0.2.0","url":"https://example.com/lolalolxd.exe","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","notes":"UI polish release"}
+    """
+    let dm = parse_update_manifest(direct)
+    assert dm is .Some(m) && m.version == "0.2.0" && m.sha256.len() == 64
+
+    let gh = """
+    {
+        "tag_name": "v0.3.0",
+        "body": "Faster rune exports\\nand better HUD",
+        "assets": [
+            {"name": "lolalolxd-cli.exe", "browser_download_url": "https://github.com/o/r/releases/download/v0.3.0/lolalolxd-cli.exe"},
+            {"name": "lolalolxd.exe", "browser_download_url": "https://github.com/o/r/releases/download/v0.3.0/lolalolxd.exe", "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/o/r/releases/download/v0.3.0/SHA256SUMS.txt"}
+        ]
+    }
+    """
+    let gm = parse_update_manifest(gh)
+    assert gm is .Some(m) && m.version == "v0.3.0" && m.url.ends_with("lolalolxd.exe") && m.sha256.len() == 64
+    assert parse_github_sums_url(gh) is .Some(su) && su.ends_with("SHA256SUMS.txt")
+
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  lolalolxd.exe\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *other.exe\n"
+    assert parse_sha256sums(sums, "lolalolxd.exe") == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert parse_sha256sums(sums, "missing.exe").is_none()
+}
+
+fn make_fake_pe(fill_byte: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(128)
+    v.push(0x4Du8)
+    v.push(0x5Au8)
+    for _ in 2..128 {
+        v.push(fill_byte)
+    }
+    v
+}
+
+test "apply_staged_binary swaps valid PE atomically and rejects bad payloads" {
+    let orig = make_fake_pe(0x11u8)
+    let good = make_fake_pe(0x22u8)
+    let good_hash = sha256_hex(good.view_of())
+
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/app.exe", orig)?
+        std.sys.Fs.write("/app.exe.new", good)?
+
+        let ok_res = apply_staged_binary("/app.exe", "/app.exe.new", good_hash, "0.2.0")
+        assert ok_res.ok && ok_res.updated
+        assert std.sys.Fs.exists("/app.exe.old")?
+        let installed = std.sys.Fs.read("/app.exe")?
+        assert installed[10] == 0x22u8
+
+        // Mismatched SHA-256 must fail and leave app.exe untouched
+        let bad_hash_bin = make_fake_pe(0x33u8)
+        std.sys.Fs.write("/app.exe.new", bad_hash_bin)?
+        let bad_res = apply_staged_binary("/app.exe", "/app.exe.new", "0000000000000000000000000000000000000000000000000000000000000000", "0.3.0")
+        assert !bad_res.ok && !bad_res.updated
+        let after_bad = std.sys.Fs.read("/app.exe")?
+        assert after_bad[10] == 0x22u8
+
+        // Non-PE payload must fail and leave app.exe untouched
+        let not_pe = std.bytes.of_str("not a windows executable at all")
+        std.sys.Fs.write("/app.exe.new", not_pe)?
+        let npe_res = apply_staged_binary("/app.exe", "/app.exe.new", "", "0.3.0")
+        assert !npe_res.ok && !npe_res.updated
+        let after_npe = std.sys.Fs.read("/app.exe")?
+        assert after_npe[10] == 0x22u8
+    }
+}
+
+test "update config persistence and check_for_update with MockTransport" {
+    let manifest_json = """
+    {"version":"0.9.0","url":"https://example.com/lolalolxd.exe","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","notes":"Auto update"}
+    """
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("manifest.json", 200, manifest_json),
+    ]
+    let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
+    provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs(), MockTransport(routes) } {
+        let none_out = check_for_update(.None)
+        assert none_out is UpdateCheckOutcome.NotConfigured
+
+        save_update_config(UpdateConfig {
+            feed_url: "https://example.com/manifest.json",
+            auto_check: true,
+        })?
+        let loaded = load_update_config()
+        assert loaded.feed_url == "https://example.com/manifest.json"
+        assert loaded.auto_check
+
+        let avail = check_for_update(.None)
+        assert avail is UpdateCheckOutcome.Available { manifest } && manifest.version == "0.9.0"
+    }
+}

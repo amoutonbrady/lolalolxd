@@ -1,0 +1,154 @@
+namespace lolalolxd
+
+// Unit tests for curated exotic builds and OP.GG off-role build lookup.
+
+fn exotic_test_catalog() -> StaticCatalog {
+    StaticCatalog {
+        version: "16.24.1",
+        champions: [
+            ChampionInfo { id: 12, key: "Alistar", name: "Alistar", title: "the Minotaur" },
+            ChampionInfo { id: 81, key: "Ezreal", name: "Ezreal", title: "the Prodigal Explorer" },
+            ChampionInfo { id: 103, key: "Ahri", name: "Ahri", title: "the Nine-Tailed Fox" },
+        ],
+    }
+}
+
+fn exotic_offrole_fixture(play: u64) -> str {
+    """
+    {
+      "data": {
+        "summary": {
+          "average_stats": {
+            "play": $play,
+            "win_rate": 0.523,
+            "pick_rate": 0.014,
+            "ban_rate": 0.008,
+            "tier": 3,
+            "rank": 22
+          }
+        },
+        "runes": [
+          {
+            "primary_page_id": 8100,
+            "secondary_page_id": 8200,
+            "primary_rune_ids": [8112, 8126, 8140, 8106],
+            "secondary_rune_ids": [8210, 8226],
+            "stat_mod_ids": [5008, 5008, 5001],
+            "play": 180,
+            "win": 96,
+            "pick_rate": 0.62
+          }
+        ],
+        "summoner_spells": [
+          { "ids": [4, 14], "play": 200, "win": 106, "pick_rate": 0.72 }
+        ],
+        "starter_items": [
+          { "ids": [1056, 2003, 2003], "play": 190, "win": 100, "pick_rate": 0.68 }
+        ],
+        "boots": [
+          { "ids": [3020], "play": 210, "win": 112, "pick_rate": 0.75 }
+        ],
+        "core_items": [
+          { "ids": [3118, 3100, 4645], "play": 160, "win": 88, "pick_rate": 0.54 }
+        ],
+        "last_items": [
+          { "ids": [3089], "play": 90, "win": 52, "pick_rate": 0.30 },
+          { "ids": [3135], "play": 70, "win": 39, "pick_rate": 0.22 }
+        ],
+        "skill_masteries": [
+          { "ids": ["Q", "W", "E"], "play": 180, "win": 95, "pick_rate": 0.65 }
+        ],
+        "skills": [
+          { "order": ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R", "W", "W", "E", "E"], "play": 150, "win": 80, "pick_rate": 0.55 }
+        ]
+      }
+    }
+    """
+}
+
+test "curated exotic builds for Alistar and Ezreal" {
+    let alistar = curated_exotic_builds_for_champ(12)
+    assert alistar.len() == 2
+    assert alistar[0].title == "AP Burst Alistar Mid"
+    assert alistar[0].role == Role.Mid
+    assert alistar[0].runes.selected_perk_ids.len() == 9
+    assert alistar[0].skill_order.len() == 15
+    assert alistar[0].core_ids.len() == 3
+    assert alistar[0].source == "High-Elo OTP / Off-Meta Index"
+    assert alistar[1].title == "AP Rocketbelt Support Alistar"
+    assert alistar[1].role == Role.Support
+
+    let ezreal = curated_exotic_builds_for_champ(81)
+    assert ezreal.len() == 1
+    assert ezreal[0].title == "Full AP One-Shot Ezreal Mid"
+    assert ezreal[0].runes.selected_perk_ids.len() == 9
+    assert ezreal[0].boots_id == 3020
+    assert ezreal[0].spell_ids.len() == 2
+}
+
+test "all_featured_exotic_builds includes all 13 champions and valid shapes" {
+    let all = all_featured_exotic_builds()
+    assert all.len() == 14
+    let required_ids: Vec<u64> = [12, 81, 54, 29, 145, 102, 14, 21, 75, 53, 103, 236, 412]
+    for cid in required_ids {
+        let found = curated_exotic_builds_for_champ(cid)
+        assert !found.is_empty()
+    }
+    for b in all {
+        assert b.champion_id > 0
+        assert !b.champion_name.is_empty()
+        assert !b.title.is_empty()
+        assert b.runes.selected_perk_ids.len() == 9
+        assert b.spell_ids.len() == 2
+        assert b.core_ids.len() == 3
+        assert b.skill_order.len() == 15
+        assert b.skill_max.len() == 3
+        assert b.source == "High-Elo OTP / Off-Meta Index"
+    }
+}
+
+test "pick_alt_role maps each main role properly" {
+    assert pick_alt_role(Role.Support) == Role.Mid
+    assert pick_alt_role(Role.Adc) == Role.Mid
+    assert pick_alt_role(Role.Top) == Role.Mid
+    assert pick_alt_role(Role.Mid) == Role.Top
+    assert pick_alt_role(Role.Jungle) == Role.Top
+}
+
+test "fetch_alt_role_exotic_build returns OP.GG off-role build when sample >= 50" {
+    let cat = exotic_test_catalog()
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/ranked/12/mid/counters", 404, ""),
+        MockRoute.get("/ranked/12/mid?tier=emerald_plus", 200, exotic_offrole_fixture(240)),
+    ]
+    provide { MockTransport(routes) } {
+        let res = fetch_alt_role_exotic_build("16.24.1", 12, Role.Support, RankTier.EmeraldPlus, cat)
+        let .Some(b) = res else {
+            assert false
+            return
+        }
+        assert b.champion_id == 12
+        assert b.champion_name == "Alistar"
+        assert b.role == Role.Mid
+        assert b.source == "OP.GG Off-Role (Mid)"
+        assert b.runes.selected_perk_ids.len() == 9
+        assert b.boots_id == 3020
+        assert b.core_ids.len() == 3
+        assert b.core_ids[0] == 3118
+        assert b.late_ids.len() == 2
+        assert b.skill_max.len() == 3
+        assert b.skill_order.len() == 15
+        assert b.summary.contains("240 games")
+    }
+}
+
+test "fetch_alt_role_exotic_build returns None when sample < 50" {
+    let cat = exotic_test_catalog()
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/ranked/12/mid?tier=emerald_plus", 200, exotic_offrole_fixture(19)),
+    ]
+    provide { MockTransport(routes) } {
+        let res = fetch_alt_role_exotic_build("16.24.1", 12, Role.Support, RankTier.EmeraldPlus, cat)
+        assert res.is_none()
+    }
+}

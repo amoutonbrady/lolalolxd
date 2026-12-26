@@ -1,0 +1,32 @@
+Package {
+    name: "lolalolxd"
+    version: "0.5.1"
+    entry: "lolalolxd.main"
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep {
+            name: "ui.app"
+            source: .Blood
+            allow_ffi: true
+        }
+        Dep {
+            name: "image"
+            source: .Blood
+        }
+        Dep {
+            name: "math"
+            source: .Blood
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["GetAsyncKeyState", "GetModuleHandleW", "LoadImageW", "FindWindowW", "SendMessageW"]
+        windows: Link {
+            libs: ["user32", "kernel32"]
+        }
+    }
+}

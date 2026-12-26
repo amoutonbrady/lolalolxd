@@ -1,0 +1,1201 @@
+namespace lolalolxd
+
+// OP.GG current-patch & rank-filtered champion stats and head-to-head matchup analytics.
+
+pub struct MatchupAnalytics {
+    pub version: str = "",
+    pub champion_id: u64 = 0,
+    pub enemy_champion_id: u64 = 0,
+    pub role: Role = Role.Mid,
+    pub tier: RankTier = RankTier.EmeraldPlus,
+    pub play: u64 = 0,
+    pub win: u64 = 0,
+    pub win_rate: f64 = 0.0,
+    pub lane_kill: u64 = 0,
+    pub lane_death: u64 = 0,
+    pub lane_solo_kill: u64 = 0,
+    pub enemy_lane_solo_kill: u64 = 0,
+    pub kill: u64 = 0,
+    pub assist: u64 = 0,
+    pub death: u64 = 0,
+    pub kill_contribution_rate: f64 = 0.0,
+    pub damage_dealt: u64 = 0,
+    pub damage_taken: u64 = 0,
+    pub first_tower_secs: u64 = 0,
+    pub enemy_first_tower_secs: u64 = 0,
+    pub total_lane_tower_kills: u64 = 0,
+    pub turret_plate_destroy: u64 = 0,
+    pub enemy_turret_plate_destroy: u64 = 0,
+    pub verdict: str = "",
+    pub insight: str = "",
+}
+
+pub struct ChampOverview {
+    pub stats: ChampionStats,
+    pub opgg_tier: u64 = 0,
+    pub opgg_rank: u64 = 0,
+    pub best_matchups: Vec<CounterRow> = [],
+    pub hard_counters: Vec<CounterRow> = [],
+}
+
+// --- Formatting helpers ---
+
+pub fn format_pct(rate_0_to_1: f64) -> str {
+    let scaled = rate_0_to_1 * 1000.0
+    if scaled < 0.0 {
+        let tenths = (-scaled + 0.5).to_u64()
+        if tenths == 0 {
+            return "0.0%"
+        }
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "-${whole}.${frac}%"
+    }
+    let tenths = (scaled + 0.5).to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}%"
+}
+
+pub fn format_mmss(secs: u64) -> str {
+    let mins = secs / 60
+    let rem = secs % 60
+    if rem < 10 {
+        "${mins}:0${rem}"
+    } else {
+        "${mins}:${rem}"
+    }
+}
+
+// --- Resilient std.json.Cursor helpers ---
+
+fn stats_cursor_u64(c: std.json.Cursor, fallback: u64) -> u64 {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { return fallback } }
+    if k != std.json.Kind.Number {
+        return fallback
+    }
+    try { c.as_u64()? } catch {
+        std.json.Bad { .. } => {
+            let f = try { c.as_f64()? } catch { std.json.Bad { .. } => { return fallback } }
+            if f < 0.0 {
+                0
+            } else {
+                (f + 0.5).to_u64()
+            }
+        },
+    }
+}
+
+fn stats_cursor_f64(c: std.json.Cursor, fallback: f64) -> f64 {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { return fallback } }
+    if k != std.json.Kind.Number {
+        return fallback
+    }
+    try { c.as_f64()? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn stats_cursor_str(c: std.json.Cursor, fallback: str) -> str {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { return fallback.clone() } }
+    if k != std.json.Kind.Str {
+        return fallback.clone()
+    }
+    try { c.as_str()? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+fn stats_read_u64(obj: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return fallback } }
+    match field {
+        .Some(c) => stats_cursor_u64(c, fallback),
+        .None => fallback,
+    }
+}
+
+fn stats_read_f64(obj: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return fallback } }
+    match field {
+        .Some(c) => stats_cursor_f64(c, fallback),
+        .None => fallback,
+    }
+}
+
+fn stats_read_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return fallback.clone() } }
+    match field {
+        .Some(c) => stats_cursor_str(c, fallback),
+        .None => fallback.clone(),
+    }
+}
+
+fn stats_read_u64_array(obj: std.json.Cursor, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return out } }
+    let .Some(arr) = field else { return out }
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(elem) = next else { break }
+        let val = stats_cursor_u64(elem, 0)
+        if val > 0 {
+            out.push(val)
+        }
+        continue
+    }
+    out
+}
+
+fn stats_read_str_array(obj: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let field = try { obj.get_field(key)? } catch { std.json.Bad { .. } => { return out } }
+    let .Some(arr) = field else { return out }
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(elem) = next else { break }
+        let ek = try { elem.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ek == std.json.Kind.Str {
+            let s = stats_cursor_str(elem, "")
+            if !s.is_empty() {
+                out.push(s)
+            }
+        }
+        continue
+    }
+    out
+}
+
+fn compute_wr(play: u64, win: u64, fallback_wr: f64) -> f64 {
+    if play > 0 {
+        win.to_f64() / play.to_f64()
+    } else {
+        fallback_wr
+    }
+}
+
+fn clone_counter_row(r: CounterRow) -> CounterRow {
+    CounterRow {
+        opponent_champion_id: r.opponent_champion_id,
+        opponent_name: r.opponent_name.clone(),
+        play: r.play,
+        win: r.win,
+        win_rate: r.win_rate,
+        lane_delta: r.lane_delta,
+    }
+}
+
+fn clone_rune_build(b: RuneBuild) -> RuneBuild {
+    let perks: Vec<u64> = []
+    for p in b.selected_perk_ids {
+        perks.push(p)
+    }
+    RuneBuild {
+        primary_style_id: b.primary_style_id,
+        sub_style_id: b.sub_style_id,
+        selected_perk_ids: perks,
+        play: b.play,
+        win: b.win,
+        pick_rate: b.pick_rate,
+        win_rate: b.win_rate,
+        label: b.label.clone(),
+    }
+}
+
+fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    cmp_f64_asc(b, a)
+}
+
+fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b {
+        Ordering.Less
+    } else if a < b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+fn parse_counters_array(arr: std.json.Cursor) -> Vec<CounterRow> {
+    let out: Vec<CounterRow> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let champ_id = stats_read_u64(item, "champion_id", 0)
+        if champ_id == 0 {
+            continue
+        }
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let fallback_wr = stats_read_f64(item, "win_rate", 0.0)
+        let wr = compute_wr(play, win, fallback_wr)
+        out.push(CounterRow {
+            opponent_champion_id: champ_id,
+            opponent_name: "",
+            play: play,
+            win: win,
+            win_rate: wr,
+            lane_delta: wr - 0.5,
+        })
+        continue
+    }
+    out
+}
+
+fn parse_runes_array(arr: std.json.Cursor) -> Vec<RuneBuild> {
+    let out: Vec<RuneBuild> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let primary_page = stats_read_u64(item, "primary_page_id", 0)
+        let secondary_page = stats_read_u64(item, "secondary_page_id", 0)
+        let primary_runes = stats_read_u64_array(item, "primary_rune_ids")
+        let secondary_runes = stats_read_u64_array(item, "secondary_rune_ids")
+        let stat_mods = stats_read_u64_array(item, "stat_mod_ids")
+        let perks: Vec<u64> = []
+        for id in primary_runes {
+            perks.push(id)
+        }
+        for id in secondary_runes {
+            perks.push(id)
+        }
+        for id in stat_mods {
+            perks.push(id)
+        }
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let pick_rate = stats_read_f64(item, "pick_rate", 0.0)
+        let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+        out.push(RuneBuild {
+            primary_style_id: primary_page,
+            sub_style_id: secondary_page,
+            selected_perk_ids: perks,
+            play: play,
+            win: win,
+            pick_rate: pick_rate,
+            win_rate: wr,
+            label: "",
+        })
+        continue
+    }
+    out
+}
+
+fn parse_spell_builds_array(arr: std.json.Cursor) -> Vec<SummonerSpellBuild> {
+    let out: Vec<SummonerSpellBuild> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let ids = stats_read_u64_array(item, "ids")
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let pick_rate = stats_read_f64(item, "pick_rate", 0.0)
+        let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+        out.push(SummonerSpellBuild {
+            spell_ids: ids,
+            play: play,
+            win: win,
+            pick_rate: pick_rate,
+            win_rate: wr,
+        })
+        continue
+    }
+    out
+}
+
+fn parse_item_builds_array(arr: std.json.Cursor) -> Vec<CoreItemBuild> {
+    let out: Vec<CoreItemBuild> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let ids = stats_read_u64_array(item, "ids")
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let pick_rate = stats_read_f64(item, "pick_rate", 0.0)
+        let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+        out.push(CoreItemBuild {
+            item_ids: ids,
+            play: play,
+            win: win,
+            pick_rate: pick_rate,
+            win_rate: wr,
+        })
+        continue
+    }
+    out
+}
+
+fn parse_skill_orders_array(arr: std.json.Cursor) -> Vec<SkillOrder> {
+    let out: Vec<SkillOrder> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let order = stats_read_str_array(item, "ids")
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let pick_rate = stats_read_f64(item, "pick_rate", 0.0)
+        let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+        out.push(SkillOrder {
+            order: order,
+            play: play,
+            win: win,
+            pick_rate: pick_rate,
+            win_rate: wr,
+        })
+        continue
+    }
+    out
+}
+
+fn parse_level_skills_array(arr: std.json.Cursor) -> Vec<SkillOrder> {
+    let out: Vec<SkillOrder> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let order = stats_read_str_array(item, "order")
+        if order.is_empty() {
+            continue
+        }
+        let play = stats_read_u64(item, "play", 0)
+        let win = stats_read_u64(item, "win", 0)
+        let pick_rate = stats_read_f64(item, "pick_rate", 0.0)
+        let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+        out.push(SkillOrder {
+            order: order,
+            play: play,
+            win: win,
+            pick_rate: pick_rate,
+            win_rate: wr,
+        })
+        continue
+    }
+    out
+}
+
+fn parse_game_lengths_array(arr: std.json.Cursor) -> Vec<GameLengthPoint> {
+    let out: Vec<GameLengthPoint> = []
+    let k = try { arr.kind()? } catch { std.json.Bad { .. } => { return out } }
+    if k != std.json.Kind.Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(item) = next else { break }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ik != std.json.Kind.Object {
+            continue
+        }
+        let minute = stats_read_u64(item, "game_length", 0)
+        let wr = stats_read_f64(item, "rate", 0.0)
+        let rank = stats_read_u64(item, "rank", 0)
+        if wr > 0.0 {
+            out.push(GameLengthPoint { minute: minute, win_rate: wr, rank: rank })
+        }
+        continue
+    }
+    out
+}
+
+fn clone_skill_order(sk: SkillOrder) -> SkillOrder {
+    let ord: Vec<str> = []
+    for s in sk.order {
+        ord.push(s.clone())
+    }
+    SkillOrder {
+        order: ord,
+        play: sk.play,
+        win: sk.win,
+        pick_rate: sk.pick_rate,
+        win_rate: sk.win_rate,
+    }
+}
+
+fn format_ratio_2(val: f64) -> str {
+    let scaled = val * 100.0
+    if scaled < 0.0 {
+        let t = (-scaled + 0.5).to_u64()
+        let f = t % 100
+        if f < 10 { "-${t / 100}.0${f}" } else { "-${t / 100}.${f}" }
+    } else {
+        let t = (scaled + 0.5).to_u64()
+        let f = t % 100
+        if f < 10 { "${t / 100}.0${f}" } else { "${t / 100}.${f}" }
+    }
+}
+
+// --- Matchup splitting & build selection ---
+
+pub fn split_matchups(counters: Vec<CounterRow>, min_games: u64) -> (Vec<CounterRow>, Vec<CounterRow>) {
+    let eligible: Vec<CounterRow> = []
+    for r in counters {
+        if r.play >= min_games {
+            eligible.push(clone_counter_row(r))
+        }
+    }
+
+    let source: Vec<CounterRow> = if eligible.len() >= 3 {
+        eligible
+    } else {
+        let all: Vec<CounterRow> = []
+        for r in counters {
+            all.push(clone_counter_row(r))
+        }
+        all
+    }
+
+    let hard: Vec<CounterRow> = []
+    let best: Vec<CounterRow> = []
+    for r in source {
+        hard.push(clone_counter_row(r))
+        best.push(clone_counter_row(r))
+    }
+
+    hard.sort_by { a, b =>
+        let c = cmp_f64_asc(a.win_rate, b.win_rate)
+        if c == Ordering.Equal {
+            cmp_u64_desc(a.play, b.play)
+        } else {
+            c
+        }
+    }
+
+    best.sort_by { a, b =>
+        let c = cmp_f64_desc(a.win_rate, b.win_rate)
+        if c == Ordering.Equal {
+            cmp_u64_desc(a.play, b.play)
+        } else {
+            c
+        }
+    }
+
+    (hard, best)
+}
+
+pub fn select_best_rune_build(builds: [RuneBuild], prefer_highest_wr: bool) -> Option<RuneBuild> {
+    if builds.is_empty() {
+        return .None
+    }
+    if builds.len() == 1 {
+        return .Some(clone_rune_build(builds[0]))
+    }
+
+    let total_play: u64 = 0
+    for b in builds {
+        total_play += b.play
+    }
+
+    let min_play = if total_play > 0 {
+        let pct_floor = total_play / 20
+        if pct_floor > 50 { pct_floor } else { 50 }
+    } else {
+        0
+    }
+
+    let candidates: Vec<RuneBuild> = []
+    for b in builds {
+        let enough_play = total_play > 0 && b.play >= min_play
+        let enough_pick = total_play == 0 && b.pick_rate >= 0.05
+        if enough_play || enough_pick {
+            candidates.push(clone_rune_build(b))
+        }
+    }
+
+    let pool: Vec<RuneBuild> = if candidates.is_empty() {
+        let all: Vec<RuneBuild> = []
+        for b in builds {
+            all.push(clone_rune_build(b))
+        }
+        all
+    } else {
+        candidates
+    }
+
+    let best_idx: u64 = 0
+    for i in 1..pool.len() {
+        let cur = pool[i]
+        let best = pool[best_idx]
+        let better = if prefer_highest_wr {
+            if cur.win_rate > best.win_rate {
+                true
+            } else if cur.win_rate == best.win_rate {
+                cur.play > best.play
+            } else {
+                false
+            }
+        } else {
+            if cur.pick_rate > best.pick_rate {
+                true
+            } else if cur.pick_rate == best.pick_rate {
+                if cur.play > best.play {
+                    true
+                } else if cur.play == best.play {
+                    cur.win_rate > best.win_rate
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if better {
+            best_idx = i
+        }
+    }
+
+    .Some(clone_rune_build(pool[best_idx]))
+}
+
+// --- Verdict & insight synthesis ---
+
+fn matchup_verdict(win_rate: f64) -> str {
+    if win_rate >= 0.52 {
+        "Favorable"
+    } else if win_rate >= 0.505 {
+        "Slightly Favored"
+    } else if win_rate >= 0.495 {
+        "Skill Matchup"
+    } else if win_rate >= 0.48 {
+        "Slightly Unfavored"
+    } else {
+        "Hard Counter"
+    }
+}
+
+fn build_matchup_insight(m: MatchupAnalytics) -> str {
+    let parts: Vec<str> = []
+
+    if m.lane_solo_kill > 0 || m.enemy_lane_solo_kill > 0 {
+        let use_per_game = m.play > 0 && (m.lane_solo_kill > 20 || m.enemy_lane_solo_kill > 20)
+        let cmp_txt = if use_per_game {
+            let gf = m.play.to_f64()
+            "${format_ratio_2(m.lane_solo_kill.to_f64() / gf)} vs ${format_ratio_2(m.enemy_lane_solo_kill.to_f64() / gf)} / game"
+        } else {
+            "${m.lane_solo_kill} vs ${m.enemy_lane_solo_kill}"
+        }
+        if use_per_game {
+            let my_pg = m.lane_solo_kill.to_f64() / m.play.to_f64()
+            let en_pg = m.enemy_lane_solo_kill.to_f64() / m.play.to_f64()
+            if my_pg >= en_pg * 1.12 {
+                parts.push("Strong solo kill edge ($cmp_txt)")
+            } else if en_pg >= my_pg * 1.12 {
+                parts.push("Respect enemy solo kill threat ($cmp_txt)")
+            } else {
+                parts.push("Even solo kill pressure ($cmp_txt)")
+            }
+        } else if m.lane_solo_kill >= m.enemy_lane_solo_kill + 2 {
+            parts.push("Strong solo kill edge ($cmp_txt)")
+        } else if m.enemy_lane_solo_kill >= m.lane_solo_kill + 2 {
+            parts.push("Respect enemy solo kill threat ($cmp_txt)")
+        } else {
+            parts.push("Even solo kill pressure ($cmp_txt)")
+        }
+    }
+
+    if m.first_tower_secs > 0 && m.enemy_first_tower_secs > 0 {
+        if m.first_tower_secs + 15 <= m.enemy_first_tower_secs {
+            let diff = m.enemy_first_tower_secs - m.first_tower_secs
+            parts.push("First tower ${format_mmss(m.first_tower_secs)} (-${diff}s faster)")
+        } else if m.enemy_first_tower_secs + 15 <= m.first_tower_secs {
+            let diff = m.first_tower_secs - m.enemy_first_tower_secs
+            parts.push("First tower ${format_mmss(m.first_tower_secs)} (+${diff}s slower)")
+        } else {
+            parts.push("Similar first tower pace (${format_mmss(m.first_tower_secs)})")
+        }
+    }
+
+    if m.damage_dealt > 0 && m.damage_taken > 0 {
+        let ratio = m.damage_dealt.to_f64() / m.damage_taken.to_f64()
+        let r_txt = "${format_ratio_2(ratio)}x damage dealt/taken"
+        if ratio >= 1.15 {
+            parts.push("High output ($r_txt)")
+        } else if ratio <= 0.85 {
+            parts.push("Heavy damage taken ($r_txt)")
+        } else {
+            parts.push("Balanced trades ($r_txt)")
+        }
+    }
+
+    if parts.is_empty() {
+        "${m.verdict} at ${format_pct(m.win_rate)} WR (${m.play} games)"
+    } else {
+        std.text.join(parts, " · ")
+    }
+}
+
+// --- OP.GG JSON parsers ---
+
+pub fn parse_opgg_counters(json: str) -> Vec<CounterRow> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data_opt = root.get_field("data")?
+    let .Some(data) = data_opt else { return [] }
+    parse_counters_array(data)
+}
+
+pub fn parse_opgg_champion_stats(
+    json: str,
+    champ_id: u64,
+    role: Role,
+    tier: RankTier,
+    patch: str,
+) -> ChampOverview fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data")?
+
+    let play: u64 = 0
+    let win: u64 = 0
+    let win_rate: f64 = 0.0
+    let pick_rate: f64 = 0.0
+    let ban_rate: f64 = 0.0
+    let opgg_tier: u64 = 0
+    let opgg_rank: u64 = 0
+
+    if data.get_field("summary")? is .Some(summary) {
+        let sk = try { summary.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if sk == std.json.Kind.Object {
+            if summary.get_field("average_stats")? is .Some(avg) {
+                let ak = try { avg.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if ak == std.json.Kind.Object {
+                    play = stats_read_u64(avg, "play", 0)
+                    win_rate = stats_read_f64(avg, "win_rate", 0.0)
+                    win = stats_read_u64(avg, "win", 0)
+                    if win == 0 && play > 0 && win_rate > 0.0 {
+                        win = (play.to_f64() * win_rate + 0.5).to_u64()
+                    }
+                    pick_rate = stats_read_f64(avg, "pick_rate", 0.0)
+                    ban_rate = stats_read_f64(avg, "ban_rate", 0.0)
+                    opgg_tier = stats_read_u64(avg, "tier", 0)
+                    opgg_rank = stats_read_u64(avg, "rank", 0)
+                }
+            }
+        }
+    }
+
+    let rune_builds: Vec<RuneBuild> = match data.get_field("runes")? {
+        .Some(c) => parse_runes_array(c),
+        .None => [],
+    }
+    let spell_builds: Vec<SummonerSpellBuild> = match data.get_field("summoner_spells")? {
+        .Some(c) => parse_spell_builds_array(c),
+        .None => [],
+    }
+    let core_items: Vec<CoreItemBuild> = match data.get_field("core_items")? {
+        .Some(c) => parse_item_builds_array(c),
+        .None => [],
+    }
+    let starting_items: Vec<CoreItemBuild> = match data.get_field("starter_items")? {
+        .Some(c) => parse_item_builds_array(c),
+        .None => [],
+    }
+    let boots: Vec<CoreItemBuild> = match data.get_field("boots")? {
+        .Some(c) => parse_item_builds_array(c),
+        .None => [],
+    }
+    let skill_max_orders: Vec<SkillOrder> = match data.get_field("skill_masteries")? {
+        .Some(c) => parse_skill_orders_array(c),
+        .None => [],
+    }
+    let level_skills: Vec<SkillOrder> = match data.get_field("skills")? {
+        .Some(c) => parse_level_skills_array(c),
+        .None => [],
+    }
+    let skill_orders: Vec<SkillOrder> = if !level_skills.is_empty() {
+        level_skills
+    } else {
+        let copy: Vec<SkillOrder> = []
+        for sk in skill_max_orders {
+            copy.push(clone_skill_order(sk))
+        }
+        copy
+    }
+    let last_items: Vec<CoreItemBuild> = match data.get_field("last_items")? {
+        .Some(c) => parse_item_builds_array(c),
+        .None => [],
+    }
+    let game_lengths: Vec<GameLengthPoint> = match data.get_field("game_lengths")? {
+        .Some(c) => parse_game_lengths_array(c),
+        .None => [],
+    }
+    let counters: Vec<CounterRow> = match data.get_field("counters")? {
+        .Some(c) => parse_counters_array(c),
+        .None => [],
+    }
+
+    let counters_copy: Vec<CounterRow> = []
+    for r in counters {
+        counters_copy.push(clone_counter_row(r))
+    }
+    let (hard, best) = split_matchups(counters_copy, 100)
+
+    let stats = ChampionStats {
+        champion_id: champ_id,
+        champion_name: "",
+        role: role,
+        tier: tier,
+        patch: patch.clone(),
+        play: play,
+        win: win,
+        pick_rate: pick_rate,
+        win_rate: win_rate,
+        ban_rate: ban_rate,
+        rune_builds: rune_builds,
+        spell_builds: spell_builds,
+        core_items: core_items,
+        starting_items: starting_items,
+        boots: boots,
+        skill_orders: skill_orders,
+        skill_max_orders: skill_max_orders,
+        last_items: last_items,
+        game_lengths: game_lengths,
+        counters: counters,
+    }
+
+    ChampOverview {
+        stats: stats,
+        opgg_tier: opgg_tier,
+        opgg_rank: opgg_rank,
+        best_matchups: best,
+        hard_counters: hard,
+    }
+}
+
+struct StatsMatchupRow {
+    champion_id: u64 = 0,
+    play: u64 = 0,
+    win: u64 = 0,
+    win_rate: f64 = 0.0,
+    lane_kill: u64 = 0,
+    lane_death: u64 = 0,
+    lane_solo_kill: u64 = 0,
+    kill: u64 = 0,
+    assist: u64 = 0,
+    death: u64 = 0,
+    kill_contribution_rate: f64 = 0.0,
+    damage_dealt: u64 = 0,
+    damage_taken: u64 = 0,
+    first_tower_secs: u64 = 0,
+    total_lane_tower_kills: u64 = 0,
+    turret_plate_destroy: u64 = 0,
+}
+
+fn stats_parse_matchup_row(item: std.json.Cursor) -> StatsMatchupRow {
+    let play = stats_read_u64(item, "play", 0)
+    let win = stats_read_u64(item, "win", 0)
+    let wr = compute_wr(play, win, stats_read_f64(item, "win_rate", 0.0))
+    StatsMatchupRow {
+        champion_id: stats_read_u64(item, "champion_id", 0),
+        play: play,
+        win: win,
+        win_rate: wr,
+        lane_kill: stats_read_u64(item, "lane_kill", 0),
+        lane_death: stats_read_u64(item, "lane_death", 0),
+        lane_solo_kill: stats_read_u64(item, "lane_solo_kill", 0),
+        kill: stats_read_u64(item, "kill", 0),
+        assist: stats_read_u64(item, "assist", 0),
+        death: stats_read_u64(item, "death", 0),
+        kill_contribution_rate: stats_read_f64(item, "kill_contribution_rate", 0.0),
+        damage_dealt: stats_read_u64(item, "damage_dealt", 0),
+        damage_taken: stats_read_u64(item, "damage_taken", 0),
+        first_tower_secs: stats_read_u64(item, "first_tower_secs", 0),
+        total_lane_tower_kills: stats_read_u64(item, "total_lane_tower_kills", 0),
+        turret_plate_destroy: stats_read_u64(item, "turret_plate_destroy", 0),
+    }
+}
+
+pub fn parse_opgg_matchup_analytics(
+    json: str,
+    champ_id: u64,
+    enemy_id: u64,
+    role: Role,
+    tier: RankTier,
+) -> MatchupAnalytics fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let version = stats_read_str(root, "version", "")
+    if version.is_empty() {
+        if root.get_field("meta")? is .Some(meta) {
+            let mk = try { meta.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if mk == std.json.Kind.Object {
+                version = stats_read_str(meta, "version", "")
+                if version.is_empty() {
+                    version = stats_read_str(meta, "patch", "")
+                }
+            }
+        }
+    }
+
+    let data = root.field("data")?
+    let dk = data.kind()?
+    if dk != std.json.Kind.Array {
+        fail std.json.Bad { at: data.offset(), field: .Some("data"), expected: "array", found: std.json.Token.Other }
+    }
+
+    let rows: Vec<StatsMatchupRow> = []
+    let cur = data
+    loop {
+        let next = cur.next_elem()?
+        let .Some(elem) = next else { break }
+        let ek = try { elem.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ek == std.json.Kind.Object {
+            rows.push(stats_parse_matchup_row(elem))
+        } else {
+            rows.push(StatsMatchupRow {})
+        }
+        if rows.len() >= 2 {
+            break
+        }
+        continue
+    }
+
+    if rows.is_empty() {
+        fail std.json.Bad { at: cur.offset(), field: .Some("data[0]"), expected: "object", found: std.json.Token.Missing }
+    }
+
+    let me_idx: u64 = 0
+    let has_enemy = rows.len() >= 2
+    let enemy_idx: u64 = 1
+    if has_enemy && rows[0].champion_id == enemy_id && rows[1].champion_id == champ_id {
+        me_idx = 1
+        enemy_idx = 0
+    }
+
+    let me = rows[me_idx]
+    let enemy_lane_solo_kill: u64 = if has_enemy { rows[enemy_idx].lane_solo_kill } else { 0 }
+    let enemy_first_tower_secs: u64 = if has_enemy { rows[enemy_idx].first_tower_secs } else { 0 }
+    let enemy_turret_plate_destroy: u64 = if has_enemy { rows[enemy_idx].turret_plate_destroy } else { 0 }
+
+    let verdict = matchup_verdict(me.win_rate)
+    let m = MatchupAnalytics {
+        version: version,
+        champion_id: champ_id,
+        enemy_champion_id: enemy_id,
+        role: role,
+        tier: tier,
+        play: me.play,
+        win: me.win,
+        win_rate: me.win_rate,
+        lane_kill: me.lane_kill,
+        lane_death: me.lane_death,
+        lane_solo_kill: me.lane_solo_kill,
+        enemy_lane_solo_kill: enemy_lane_solo_kill,
+        kill: me.kill,
+        assist: me.assist,
+        death: me.death,
+        kill_contribution_rate: me.kill_contribution_rate,
+        damage_dealt: me.damage_dealt,
+        damage_taken: me.damage_taken,
+        first_tower_secs: me.first_tower_secs,
+        enemy_first_tower_secs: enemy_first_tower_secs,
+        total_lane_tower_kills: me.total_lane_tower_kills,
+        turret_plate_destroy: me.turret_plate_destroy,
+        enemy_turret_plate_destroy: enemy_turret_plate_destroy,
+        verdict: verdict,
+        insight: "",
+    }
+    m.insight = build_matchup_insight(m)
+    m
+}
+
+// --- Network fetchers ---
+
+pub fn fetch_champion_overview(
+    patch: str,
+    champ_id: u64,
+    role: Role,
+    tier: RankTier,
+) -> ChampOverview needs { HttpTransport } fails { HttpError, std.json.Bad } {
+    let url = "https://lol-api-champion.op.gg/api/global/champions/ranked/${champ_id}/${role.api_slug()}?tier=${tier.api_slug()}"
+    let resp = HttpTransport.send(HttpRequest.get(url))?
+    if !resp.is_ok() {
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "OP.GG champion stats request failed with HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+
+    let overview = parse_opgg_champion_stats(resp.body, champ_id, role, tier, patch)?
+
+    // Best-effort fetch of full counters list.
+    let counters_url = "https://lol-api-champion.op.gg/api/global/champions/ranked/${champ_id}/${role.api_slug()}/counters?tier=${tier.api_slug()}"
+    let counters_resp: Option<HttpResponse> = try {
+        .Some(HttpTransport.send(HttpRequest.get(counters_url))?)
+    } catch {
+        HttpError { .. } => .None,
+    }
+
+    if counters_resp is .Some(cr) {
+        if cr.is_ok() {
+            let parsed: Option<Vec<CounterRow>> = try {
+                .Some(parse_opgg_counters(cr.body)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if parsed is .Some(rows) {
+                if !rows.is_empty() {
+                    let copy: Vec<CounterRow> = []
+                    for r in rows {
+                        copy.push(clone_counter_row(r))
+                    }
+                    let (hard, best) = split_matchups(copy, 100)
+                    overview.stats.counters = rows
+                    overview.hard_counters = hard
+                    overview.best_matchups = best
+                }
+            }
+        }
+    }
+
+    overview
+}
+
+pub fn fetch_matchup_analytics(
+    champ_id: u64,
+    role: Role,
+    enemy_id: u64,
+    tier: RankTier,
+) -> MatchupAnalytics needs { HttpTransport } fails { HttpError, std.json.Bad } {
+    let url = "https://lol-api-champion.op.gg/api/global/champions/ranked/${champ_id}/${role.api_slug()}/counters/${enemy_id}?tier=${tier.api_slug()}"
+    let resp = HttpTransport.send(HttpRequest.get(url))?
+    if !resp.is_ok() {
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "OP.GG matchup analytics request failed with HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+    parse_opgg_matchup_analytics(resp.body, champ_id, enemy_id, role, tier)?
+}
+
+fn clone_tier_list_row(r: TierListRow) -> TierListRow {
+    let weak: Vec<u64> = []
+    for id in r.weak_against {
+        weak.push(id)
+    }
+    TierListRow {
+        champion_id: r.champion_id,
+        role: r.role,
+        tier: r.tier,
+        rank: r.rank,
+        rank_prev: r.rank_prev,
+        play: r.play,
+        win_rate: r.win_rate,
+        pick_rate: r.pick_rate,
+        ban_rate: r.ban_rate,
+        kda: r.kda,
+        weak_against: weak,
+    }
+}
+
+pub fn parse_opgg_tier_list(json: str) -> Vec<TierListRow> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data")?
+    let dk = data.kind()?
+    if dk != std.json.Kind.Array {
+        return []
+    }
+
+    let out: Vec<TierListRow> = []
+    let cur = data
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(champ) = next else { break }
+        let ck = try { champ.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if ck != std.json.Kind.Object {
+            continue
+        }
+        let champ_id = stats_read_u64(champ, "id", 0)
+        if champ_id == 0 {
+            continue
+        }
+        let pos_opt = try { champ.get_field("positions")? } catch { std.json.Bad { .. } => .None }
+        let .Some(positions) = pos_opt else { continue }
+        let pk = try { positions.kind()? } catch { std.json.Bad { .. } => { continue } }
+        if pk != std.json.Kind.Array {
+            continue
+        }
+        let pcur = positions
+        loop {
+            let pnext = try { pcur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(pos) = pnext else { break }
+            let pname = stats_read_str(pos, "name", "")
+            if pname.is_empty() {
+                continue
+            }
+            let role = Role.from_lcu_position(pname)
+            let stats_opt = try { pos.get_field("stats")? } catch { std.json.Bad { .. } => .None }
+            let .Some(st) = stats_opt else { continue }
+            let play = stats_read_u64(st, "play", 0)
+            let win_rate = stats_read_f64(st, "win_rate", 0.0)
+            let pick_rate = stats_read_f64(st, "pick_rate", 0.0)
+            let ban_rate = stats_read_f64(st, "ban_rate", 0.0)
+            let kda = stats_read_f64(st, "kda", 0.0)
+            let tier: u64 = 0
+            let rank: u64 = 0
+            let rank_prev: u64 = 0
+            if try { st.get_field("tier_data")? } catch { std.json.Bad { .. } => .None } is .Some(td) {
+                tier = stats_read_u64(td, "tier", 0)
+                rank = stats_read_u64(td, "rank", 0)
+                rank_prev = stats_read_u64(td, "rank_prev", 0)
+            }
+            let weak: Vec<u64> = []
+            if try { pos.get_field("counters")? } catch { std.json.Bad { .. } => .None } is .Some(cs) {
+                let csk = try { cs.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if csk == std.json.Kind.Array {
+                    let ccur = cs
+                    loop {
+                        let cnext = try { ccur.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                        let .Some(co) = cnext else { break }
+                        let cid = stats_read_u64(co, "champion_id", 0)
+                        if cid > 0 {
+                            weak.push(cid)
+                        }
+                        if weak.len() >= 3 {
+                            break
+                        }
+                        continue
+                    }
+                }
+            }
+            if play > 0 {
+                out.push(TierListRow {
+                    champion_id: champ_id,
+                    role: role,
+                    tier: tier,
+                    rank: rank,
+                    rank_prev: rank_prev,
+                    play: play,
+                    win_rate: win_rate,
+                    pick_rate: pick_rate,
+                    ban_rate: ban_rate,
+                    kda: kda,
+                    weak_against: weak,
+                })
+            }
+            continue
+        }
+        continue
+    }
+
+    out.sort_by { a, b =>
+        let ta: u64 = if a.tier == 0 { 99 } else { a.tier }
+        let tb: u64 = if b.tier == 0 { 99 } else { b.tier }
+        if ta < tb {
+            Ordering.Less
+        } else if ta > tb {
+            Ordering.Greater
+        } else {
+            let ra: u64 = if a.rank == 0 { 9999 } else { a.rank }
+            let rb: u64 = if b.rank == 0 { 9999 } else { b.rank }
+            if ra < rb {
+                Ordering.Less
+            } else if ra > rb {
+                Ordering.Greater
+            } else {
+                cmp_f64_desc(a.win_rate, b.win_rate)
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_tier_list(tier: RankTier) -> Vec<TierListRow> needs { HttpTransport } fails { HttpError, std.json.Bad } {
+    let url = "https://lol-api-champion.op.gg/api/global/champions/ranked?tier=${tier.api_slug()}"
+    let resp = HttpTransport.send(HttpRequest.get(url))?
+    if !resp.is_ok() {
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "OP.GG tier list request failed with HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+    parse_opgg_tier_list(resp.body)?
+}
+
+pub fn filter_tier_list(rows: [TierListRow], role: Option<Role>) -> Vec<TierListRow> {
+    let out: Vec<TierListRow> = []
+    for r in rows {
+        match role {
+            .None => out.push(clone_tier_list_row(r)),
+            .Some(want) => {
+                if r.role == want {
+                    out.push(clone_tier_list_row(r))
+                }
+            },
+        }
+    }
+    out
+}

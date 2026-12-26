@@ -1,0 +1,2179 @@
+namespace lolalolxd
+
+// Riot-compliant League Client (LCU) and Live Client Data API (127.0.0.1:2999) integration.
+
+// --- 1. Dual LCU Credential Discovery ---
+
+pub fn parse_lockfile(content: str) -> Option<LcuCredentials> {
+    let trimmed = content.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split(":")
+    if parts.len() < 5 {
+        return .None
+    }
+    let pid = try { std.num.parse_u64(parts[1].trim())? } catch {
+        Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    let port = try { std.num.parse_u64(parts[2].trim())? } catch {
+        Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    if port == 0 {
+        return .None
+    }
+    let password = parts[3].trim()
+    if password.is_empty() {
+        return .None
+    }
+    let proto_raw = parts[4].trim()
+    let protocol = if proto_raw.is_empty() { "https" } else { proto_raw }
+    .Some(LcuCredentials {
+        port: port,
+        password: password,
+        protocol: protocol,
+        pid: pid,
+    })
+}
+
+fn is_flag_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39
+}
+
+fn extract_flag_value(cmdline: str, flag_prefix: str) -> Option<str> {
+    let start = try { cmdline.find(flag_prefix)? } catch { NotFound { .. } => { return .None } }
+    let val_start = start + flag_prefix.len()
+    let n = cmdline.len()
+    if val_start >= n {
+        return .None
+    }
+    let val_end = n
+    loop (i: u64 = val_start) {
+        if i >= n {
+            break
+        }
+        if is_flag_delim(cmdline.byte(i)) {
+            val_end = i
+            break
+        }
+        continue(i + 1)
+    }
+    if val_end <= val_start {
+        return .None
+    }
+    .Some(cmdline[val_start..val_end].clone())
+}
+
+pub fn parse_cmdline_credentials(cmdline: str) -> Option<LcuCredentials> {
+    let .Some(port_str) = extract_flag_value(cmdline, "--app-port=") else { return .None }
+    let .Some(token) = extract_flag_value(cmdline, "--remoting-auth-token=") else { return .None }
+    let port = try { std.num.parse_u64(port_str)? } catch {
+        Malformed { .. } => { return .None },
+        std.Overflow { .. } => { return .None },
+    }
+    if port == 0 || token.is_empty() {
+        return .None
+    }
+    let pid = match extract_flag_value(cmdline, "--app-pid=") {
+        .Some(p) => try { std.num.parse_u64(p)? } catch {
+            Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        },
+        .None => 0,
+    }
+    .Some(LcuCredentials {
+        port: port,
+        password: token,
+        protocol: "https",
+        pid: pid,
+    })
+}
+
+fn try_read_lockfile(path: str) -> Option<LcuCredentials> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None },
+        Malformed { .. } => { return .None },
+    }
+    parse_lockfile(content)
+}
+
+pub fn discover_lcu_mode(override_path: Option<str>, allow_powershell: bool) -> Option<LcuCredentials> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if override_path is .Some(p) {
+        let found = try_read_lockfile(p)
+        if found.is_some() {
+            return found
+        }
+    }
+
+    if std.sys.Env.var("LOL_LOCKFILE") is .Some(env_path) {
+        let found = try_read_lockfile(env_path)
+        if found.is_some() {
+            return found
+        }
+    }
+
+    let c_path = r"C:\Riot Games\League of Legends\lockfile"
+    let c_found = try_read_lockfile(c_path)
+    if c_found.is_some() {
+        return c_found
+    }
+
+    let d_path = r"D:\Riot Games\League of Legends\lockfile"
+    let d_found = try_read_lockfile(d_path)
+    if d_found.is_some() {
+        return d_found
+    }
+
+    if !allow_powershell {
+        return .None
+    }
+
+    // Fallback: read-only PowerShell process command-line query.
+    let cmd = std.sys.Command {
+        program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        args: [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" | Select-Object -ExpandProperty CommandLine",
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5000000000,
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => { return .None },
+        std.sys.Nonzero { .. } => { return .None },
+    }
+    parse_cmdline_credentials(out.stdout)
+}
+
+pub fn discover_lcu(override_path: Option<str>) -> Option<LcuCredentials> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    discover_lcu_mode(override_path, true)
+}
+
+// --- 2. LCU REST API Helpers ---
+
+pub fn lcu_request(
+    creds: LcuCredentials,
+    method: HttpMethod,
+    path: str,
+    body: str,
+) -> HttpResponse needs { HttpTransport } fails { HttpError } {
+    let proto = if creds.protocol.is_empty() { "https" } else { creds.protocol.clone() }
+    let url = "$proto://127.0.0.1:${creds.port}$path"
+    let headers: Vec<(str, str)> = if body.is_empty() {
+        [("Accept", "application/json")]
+    } else {
+        [("Content-Type", "application/json"), ("Accept", "application/json")]
+    }
+    let req = HttpRequest {
+        method: method,
+        url: url,
+        headers: headers,
+        body: body.clone(),
+        timeout_secs: 5,
+        insecure_local: true,
+        basic_auth: .Some("riot:${creds.password}"),
+    }
+    HttpTransport.send(req)?
+}
+
+pub fn fetch_summoner_name(creds: LcuCredentials) -> Option<str> needs { HttpTransport } {
+    let resp = try { lcu_request(creds, HttpMethod.Get, "/lol-summoner/v1/current-summoner", "")? } catch {
+        HttpError { .. } => { return .None },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(resp.body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let game_name = try { cur.str_or("gameName", "")? } catch { std.json.Bad { .. } => "" }
+    if !game_name.is_empty() {
+        let tag_line = try { cur.str_or("tagLine", "")? } catch { std.json.Bad { .. } => "" }
+        if !tag_line.is_empty() {
+            return .Some("$game_name#$tag_line")
+        }
+        return .Some(game_name)
+    }
+    let display_name = try { cur.str_or("displayName", "")? } catch { std.json.Bad { .. } => "" }
+    if !display_name.is_empty() {
+        return .Some(display_name)
+    }
+    .None
+}
+
+fn trim_json_quotes(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if n >= 2 && t.byte(0) == 34 && t.byte(n - 1) == 34 {
+        t[1..n - 1].clone()
+    } else {
+        t
+    }
+}
+
+pub fn fetch_gameflow_phase(creds: LcuCredentials) -> str needs { HttpTransport } {
+    let resp = try { lcu_request(creds, HttpMethod.Get, "/lol-gameflow/v1/gameflow-phase", "")? } catch {
+        HttpError { .. } => { return "Offline" },
+    }
+    if !resp.is_ok() {
+        return "Offline"
+    }
+    let phase = trim_json_quotes(resp.body)
+    if phase.is_empty() { "Offline" } else { phase }
+}
+
+pub fn parse_champ_select_json(json: str) -> Option<ChampSelectState> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let local_cell_id = try { cur.i64_or("localPlayerCellId", -1)? } catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    let my_champ_id: u64 = 0
+    let my_role = Role.Mid
+    let allies: Vec<u64> = []
+    let enemies: Vec<u64> = []
+    let bans: Vec<u64> = []
+    let phase = ""
+
+    if try { cur.opt_field("timer")? } catch { std.json.Bad { .. } => .None } is .Some(t_cur) {
+        phase = try { t_cur.str_or("phase", "")? } catch { std.json.Bad { .. } => "" }
+    }
+
+    if try { cur.opt_field("myTeam")? } catch { std.json.Bad { .. } => .None } is .Some(team_cur) {
+        let iter = team_cur
+        loop {
+            let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(p) = elem_opt else { break }
+            let cell_id = try { p.i64_or("cellId", -1)? } catch { std.json.Bad { .. } => -1 }
+            let champ_id = try { p.u64_or("championId", 0)? } catch { std.json.Bad { .. } => 0 }
+            let intent_id = try { p.u64_or("championPickIntent", 0)? } catch { std.json.Bad { .. } => 0 }
+            let pos = try { p.str_or("assignedPosition", "")? } catch { std.json.Bad { .. } => "" }
+
+            if cell_id == local_cell_id && local_cell_id >= 0 {
+                my_champ_id = if champ_id > 0 { champ_id } else { intent_id }
+                if !pos.is_empty() {
+                    my_role = Role.from_lcu_position(pos)
+                }
+            }
+            if champ_id > 0 {
+                allies.push(champ_id)
+            }
+        }
+    }
+
+    if try { cur.opt_field("theirTeam")? } catch { std.json.Bad { .. } => .None } is .Some(enemy_cur) {
+        let iter = enemy_cur
+        loop {
+            let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(p) = elem_opt else { break }
+            let champ_id = try { p.u64_or("championId", 0)? } catch { std.json.Bad { .. } => 0 }
+            if champ_id > 0 {
+                enemies.push(champ_id)
+            }
+        }
+    }
+
+    if try { cur.opt_field("bans")? } catch { std.json.Bad { .. } => .None } is .Some(b_cur) {
+        if try { b_cur.opt_field("myTeamBans")? } catch { std.json.Bad { .. } => .None } is .Some(mb_cur) {
+            let iter = mb_cur
+            loop {
+                let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                let .Some(el) = elem_opt else { break }
+                let bid = try { el.as_u64()? } catch { std.json.Bad { .. } => 0 }
+                if bid > 0 {
+                    bans.push(bid)
+                }
+            }
+        }
+        if try { b_cur.opt_field("theirTeamBans")? } catch { std.json.Bad { .. } => .None } is .Some(tb_cur) {
+            let iter = tb_cur
+            loop {
+                let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                let .Some(el) = elem_opt else { break }
+                let bid = try { el.as_u64()? } catch { std.json.Bad { .. } => 0 }
+                if bid > 0 {
+                    bans.push(bid)
+                }
+            }
+        }
+    }
+
+    .Some(ChampSelectState {
+        active: local_cell_id >= 0 || my_champ_id > 0 || !allies.is_empty() || !enemies.is_empty(),
+        local_cell_id: local_cell_id,
+        my_champion_id: my_champ_id,
+        my_role: my_role,
+        ally_champion_ids: allies,
+        enemy_champion_ids: enemies,
+        banned_champion_ids: bans,
+        phase: phase,
+    })
+}
+
+pub fn fetch_champ_select(creds: LcuCredentials) -> Option<ChampSelectState> needs { HttpTransport } {
+    let resp = try { lcu_request(creds, HttpMethod.Get, "/lol-champ-select/v1/session", "")? } catch {
+        HttpError { .. } => { return .None },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    parse_champ_select_json(resp.body)
+}
+
+fn lcu_read_u64_array(cur: std.json.Cursor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let iter = cur
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(el) = elem_opt else { break }
+        let v = try { el.as_u64()? } catch { std.json.Bad { .. } => 0 }
+        if v > 0 {
+            out.push(v)
+        }
+    }
+    out
+}
+
+pub fn parse_perk_pages_json(json: str) -> Vec<LcuPerkPage> {
+    let pages: Vec<LcuPerkPage> = []
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        return pages
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let iter = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(p) = elem_opt else { break }
+        let id = try { p.u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+        let name = try { p.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+        let primary = try { p.u64_or("primaryStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+        let sub = try { p.u64_or("subStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+        let perks: Vec<u64> = match (try { p.opt_field("selectedPerkIds")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(arr) => lcu_read_u64_array(arr),
+            .None => [],
+        }
+        let is_active = try { p.bool_or("current", false)? } catch { std.json.Bad { .. } => false }
+        let is_editable = try { p.bool_or("isEditable", true)? } catch { std.json.Bad { .. } => true }
+        let is_valid = try { p.bool_or("isValid", true)? } catch { std.json.Bad { .. } => true }
+        pages.push(LcuPerkPage {
+            id: id,
+            name: name,
+            primary_style_id: primary,
+            sub_style_id: sub,
+            selected_perk_ids: perks,
+            is_active: is_active,
+            is_editable: is_editable,
+            is_valid: is_valid,
+        })
+    }
+    pages
+}
+
+pub fn fetch_lcu_recommended_runes(
+    creds: LcuCredentials,
+    champ_id: u64,
+    role: Role,
+) -> Option<RuneBuild> needs { HttpTransport } {
+    let path = "/lol-perks/v1/recommended-pages/champion/$champ_id/position/${role.lcu_position()}/map/11"
+    let resp = try { lcu_request(creds, HttpMethod.Get, path, "")? } catch {
+        HttpError { .. } => { return .None },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(resp.body)
+    let iter = std.json.Cursor.new(bytes.view_of())
+    let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { return .None } }
+    let .Some(p) = elem_opt else { return .None }
+
+    let primary = try { p.u64_or("primaryStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+    if primary == 0 {
+        primary = try { p.u64_or("primaryPerkStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+    }
+    let sub = try { p.u64_or("subStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+    if sub == 0 {
+        sub = try { p.u64_or("secondaryPerkStyleId", 0)? } catch { std.json.Bad { .. } => 0 }
+    }
+    let perks: Vec<u64> = match (try { p.opt_field("selectedPerkIds")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(arr) => lcu_read_u64_array(arr),
+        .None => match (try { p.opt_field("perkIds")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(arr2) => lcu_read_u64_array(arr2),
+            .None => [],
+        },
+    }
+    if primary == 0 || perks.is_empty() {
+        return .None
+    }
+    let label = try { p.str_or("title", "LCU Recommended")? } catch { std.json.Bad { .. } => "LCU Recommended" }
+    .Some(RuneBuild {
+        primary_style_id: primary,
+        sub_style_id: sub,
+        selected_perk_ids: perks,
+        label: label,
+    })
+}
+
+// --- 3. Auto Rune Export Engine ---
+
+pub fn build_perk_page_json(name: str, build: RuneBuild) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_u64("primaryStyleId", build.primary_style_id)
+    w.field_u64("subStyleId", build.sub_style_id)
+    w.key("selectedPerkIds")
+    w.begin_array()
+    for id in build.selected_perk_ids {
+        w.u64(id)
+    }
+    w.end_array()
+    w.field_bool("current", true)
+    w.end_object()
+    w.finish()
+}
+
+fn parse_created_page_id(body: str) -> u64 {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try { cur.u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+}
+
+fn replace_page(
+    creds: LcuCredentials,
+    target_id: u64,
+    page_name: str,
+    body: str,
+) -> ExportResult needs { HttpTransport } {
+    let put_path = "/lol-perks/v1/pages/$target_id"
+    let put_resp = try { lcu_request(creds, HttpMethod.Put, put_path, body)? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "PUT failed: $message",
+            }
+        },
+    }
+    if put_resp.is_ok() {
+        return ExportResult {
+            ok: true,
+            message: "Updated rune page '$page_name'",
+            exported_id: target_id,
+        }
+    }
+    // Fallback: DELETE + POST
+    let _ = try { lcu_request(creds, HttpMethod.Delete, put_path, "")? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "PUT (${put_resp.status}) and DELETE failed: $message",
+            }
+        },
+    }
+    let post_resp = try { lcu_request(creds, HttpMethod.Post, "/lol-perks/v1/pages", body)? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "DELETE succeeded but POST failed: $message",
+            }
+        },
+    }
+    if post_resp.is_ok() {
+        let new_id = parse_created_page_id(post_resp.body)
+        ExportResult {
+            ok: true,
+            message: "Replaced rune page '$page_name'",
+            exported_id: new_id,
+        }
+    } else {
+        ExportResult {
+            ok: false,
+            message: "Failed to replace rune page (HTTP ${post_resp.status})",
+        }
+    }
+}
+
+pub fn export_rune_page(
+    creds: LcuCredentials,
+    page_name: str,
+    build: RuneBuild,
+) -> ExportResult needs { HttpTransport } {
+    let body = build_perk_page_json(page_name, build)
+    let pages_resp = try { lcu_request(creds, HttpMethod.Get, "/lol-perks/v1/pages", "")? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "Failed to fetch rune pages: $message",
+            }
+        },
+    }
+    if !pages_resp.is_ok() {
+        return ExportResult {
+            ok: false,
+            message: "Failed to fetch rune pages (HTTP ${pages_resp.status})",
+        }
+    }
+
+    let pages = parse_perk_pages_json(pages_resp.body)
+
+    // Prefer updating an existing editable "Blood:" page.
+    let blood_id: Option<u64> = .None
+    let active_editable_id: Option<u64> = .None
+    let last_editable_id: Option<u64> = .None
+
+    for p in pages {
+        if !p.is_editable {
+            continue
+        }
+        last_editable_id = .Some(p.id)
+        if p.is_active && active_editable_id.is_none() {
+            active_editable_id = .Some(p.id)
+        }
+        if p.name.starts_with("Blood:") && blood_id.is_none() {
+            blood_id = .Some(p.id)
+        }
+    }
+
+    if blood_id is .Some(target_id) {
+        return replace_page(creds, target_id, page_name, body)
+    }
+
+    // Otherwise try creating a new page.
+    let post_resp = try { lcu_request(creds, HttpMethod.Post, "/lol-perks/v1/pages", body)? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "Failed to create rune page: $message",
+            }
+        },
+    }
+    if post_resp.is_ok() {
+        let new_id = parse_created_page_id(post_resp.body)
+        return ExportResult {
+            ok: true,
+            message: "Created rune page '$page_name'",
+            exported_id: new_id,
+        }
+    }
+
+    // Full-slots fallback: replace active editable page, or last editable page.
+    // Never touches is_editable == false Riot preset pages.
+    let fallback_id: Option<u64> = match active_editable_id {
+        .Some(id) => .Some(id),
+        .None => last_editable_id,
+    }
+    match fallback_id {
+        .Some(target_id) => replace_page(creds, target_id, page_name, body),
+        .None => ExportResult {
+            ok: false,
+            message: "Cannot export rune page: max pages reached and no editable page found (HTTP ${post_resp.status})",
+        },
+    }
+}
+
+pub struct ExportDeduper {
+    pub last_key: str = "",
+}
+
+pub fn should_export(d: ExportDeduper, key: str) -> bool {
+    !key.is_empty() && d.last_key != key
+}
+
+pub fn mark_exported(mut d: ExportDeduper, key: str) {
+    d.last_key = key.clone()
+}
+
+pub fn reset(mut d: ExportDeduper) {
+    d.last_key = ""
+}
+
+pub fn make_export_key(champ_id: u64, role: Role, tier: RankTier, build: RuneBuild) -> str {
+    let key = "$champ_id|${role.api_slug()}|${tier.api_slug()}|${build.primary_style_id}|${build.sub_style_id}"
+    for id in build.selected_perk_ids {
+        key.push(",")
+        std.text.push_u64(mut key, id)
+    }
+    key
+}
+
+// --- 3b. Auto Summoner Spell Export ---
+
+pub fn build_summoner_spells_json(spell1_id: u64, spell2_id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("spell1Id", spell1_id)
+    w.field_u64("spell2Id", spell2_id)
+    w.end_object()
+    w.finish()
+}
+
+pub fn export_summoner_spells(
+    creds: LcuCredentials,
+    spell1_id: u64,
+    spell2_id: u64,
+) -> ExportResult needs { HttpTransport } {
+    if spell1_id == 0 || spell2_id == 0 {
+        return ExportResult {
+            ok: false,
+            message: "Invalid summoner spell selection.",
+        }
+    }
+    let body = build_summoner_spells_json(spell1_id, spell2_id)
+    let resp = try { lcu_request(creds, HttpMethod.Patch, "/lol-champ-select/v1/session/my-selection", body)? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "Spell PATCH failed: $message",
+            }
+        },
+    }
+    if resp.is_ok() {
+        ExportResult {
+            ok: true,
+            message: "Applied recommended summoner spells.",
+        }
+    } else {
+        ExportResult {
+            ok: false,
+            message: "Failed to apply summoner spells (HTTP ${resp.status})",
+        }
+    }
+}
+
+pub fn make_spell_export_key(champ_id: u64, role: Role, spell1_id: u64, spell2_id: u64) -> str {
+    "$champ_id|${role.api_slug()}|spells|$spell1_id,$spell2_id"
+}
+
+// --- 4. Live Client Data API (https://127.0.0.1:2999) ---
+
+pub fn compute_objective_timers_for_mode(
+    events: [LiveEvent],
+    game_time: f64,
+    game_mode: str,
+) -> Vec<ObjectiveTimer> {
+    let mode = std.text.upper(game_mode.trim())
+    if mode == "ARAM" || mode == "CHERRY" || mode == "STRAWBERRY" || mode == "BRAWL" || mode == "FIRSTBLOOD" {
+        return []
+    }
+
+    let dragon_kill_time: Option<f64> = .None
+    let dragon_kills: u64 = 0
+    let baron_kill_time: Option<f64> = .None
+
+    for ev in events {
+        if ev.event_name == "DragonKill" {
+            dragon_kills += 1
+            match dragon_kill_time {
+                .Some(prev) => {
+                    if ev.event_time >= prev {
+                        dragon_kill_time = .Some(ev.event_time)
+                    }
+                },
+                .None => {
+                    dragon_kill_time = .Some(ev.event_time)
+                },
+            }
+        } else if ev.event_name == "BaronKill" {
+            match baron_kill_time {
+                .Some(prev) => {
+                    if ev.event_time >= prev {
+                        baron_kill_time = .Some(ev.event_time)
+                    }
+                },
+                .None => {
+                    baron_kill_time = .Some(ev.event_time)
+                },
+            }
+        }
+    }
+
+    let dragon_name = "Dragon"
+    let dragon_spawn: f64 = 300.0
+    let baron_spawn: f64 = 1200.0
+
+    if mode == "SWIFTPLAY" {
+        baron_spawn = match baron_kill_time {
+            .Some(t) => t + 360.0,
+            .None => 720.0,
+        }
+        if dragon_kill_time is .Some(t) && t >= 900.0 {
+            dragon_spawn = t + 360.0
+            dragon_name = "Elder"
+        } else if game_time >= 900.0 {
+            dragon_spawn = 900.0
+            dragon_name = "Elder"
+        } else {
+            let raw = match dragon_kill_time {
+                .Some(t) => t + 300.0,
+                .None => 300.0,
+            }
+            if raw >= 900.0 {
+                dragon_spawn = 900.0
+                dragon_name = "Elder"
+            } else {
+                dragon_spawn = raw
+                dragon_name = "Dragon"
+            }
+        }
+    } else {
+        let is_elder = dragon_kills >= 4
+        dragon_name = if is_elder { "Elder" } else { "Dragon" }
+        dragon_spawn = match dragon_kill_time {
+            .Some(t) => t + (if is_elder { 360.0 } else { 300.0 }),
+            .None => 300.0,
+        }
+        baron_spawn = match baron_kill_time {
+            .Some(t) => t + 360.0,
+            .None => 1200.0,
+        }
+    }
+
+    let dragon_alive = game_time >= dragon_spawn
+    let dragon_rem = if dragon_alive { 0.0 } else { dragon_spawn - game_time }
+    let baron_alive = game_time >= baron_spawn
+    let baron_rem = if baron_alive { 0.0 } else { baron_spawn - game_time }
+
+    [
+        ObjectiveTimer {
+            name: dragon_name,
+            spawn_time: dragon_spawn,
+            alive: dragon_alive,
+            seconds_remaining: dragon_rem,
+        },
+        ObjectiveTimer {
+            name: "Baron",
+            spawn_time: baron_spawn,
+            alive: baron_alive,
+            seconds_remaining: baron_rem,
+        },
+    ]
+}
+
+pub fn compute_objective_timers(events: [LiveEvent], game_time: f64) -> Vec<ObjectiveTimer> {
+    compute_objective_timers_for_mode(events, game_time, "CLASSIC")
+}
+
+fn read_ability_level(ab_cur: std.json.Cursor, key: str) -> u64 {
+    if try { ab_cur.opt_field(key)? } catch { std.json.Bad { .. } => .None } is .Some(slot_cur) {
+        try { slot_cur.u64_or("abilityLevel", 0)? } catch { std.json.Bad { .. } => 0 }
+    } else {
+        0
+    }
+}
+
+pub fn parse_live_spell_key(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let prefix = "GeneratedTip_SummonerSpell_"
+    if t.starts_with(prefix) {
+        let rest = t[prefix.len()..t.len()]
+        let suffix = "_DisplayName"
+        if rest.ends_with(suffix) && rest.len() > suffix.len() {
+            return rest[0..(rest.len() - suffix.len())].clone()
+        }
+        return rest.clone()
+    }
+    let low = std.text.lower(t)
+    if low == "flash" || low == "summonerflash" {
+        "SummonerFlash"
+    } else if low == "ignite" || low == "summonerdot" {
+        "SummonerDot"
+    } else if low == "teleport" || low == "unleashed teleport" || low == "summonerteleport" {
+        "SummonerTeleport"
+    } else if low == "heal" || low == "summonerheal" {
+        "SummonerHeal"
+    } else if low == "exhaust" || low == "summonerexhaust" {
+        "SummonerExhaust"
+    } else if low == "barrier" || low == "summonerbarrier" {
+        "SummonerBarrier"
+    } else if low == "cleanse" || low == "summonerboost" {
+        "SummonerBoost"
+    } else if low == "ghost" || low == "summonerhaste" {
+        "SummonerHaste"
+    } else if low.contains("smite") || low == "summonersmite" {
+        "SummonerSmite"
+    } else if low == "mark" || low == "dash" || low == "summonersnowball" {
+        "SummonerSnowball"
+    } else if low == "clarity" || low == "summonermana" {
+        "SummonerMana"
+    } else if t.starts_with("Summoner") {
+        t.clone()
+    } else {
+        ""
+    }
+}
+
+fn read_live_spell_key(sp_cur: std.json.Cursor, slot_key: str) -> str {
+    if try { sp_cur.opt_field(slot_key)? } catch { std.json.Bad { .. } => .None } is .Some(obj) {
+        let raw = try { obj.str_or("rawDisplayName", "")? } catch { std.json.Bad { .. } => "" }
+        let k1 = parse_live_spell_key(raw)
+        if !k1.is_empty() {
+            return k1
+        }
+        let disp = try { obj.str_or("displayName", "")? } catch { std.json.Bad { .. } => "" }
+        return parse_live_spell_key(disp)
+    }
+    ""
+}
+
+pub fn role_sort_rank(pos: str) -> u64 {
+    let u = std.text.upper(pos.trim())
+    if u == "TOP" {
+        0
+    } else if u == "JUNGLE" || u == "JGL" {
+        1
+    } else if u == "MIDDLE" || u == "MID" {
+        2
+    } else if u == "BOTTOM" || u == "BOT" || u == "ADC" {
+        3
+    } else if u == "UTILITY" || u == "SUPPORT" || u == "SUP" {
+        4
+    } else {
+        5
+    }
+}
+
+pub fn parse_live_game(
+    gamestats_json: str,
+    active_json: str,
+    players_json: str,
+    events_json: str,
+) -> Option<LiveGameState> {
+    let gs_trim = gamestats_json.trim()
+    if gs_trim.is_empty() {
+        return .None
+    }
+    let gs_bytes = std.bytes.of_str(gs_trim)
+    let gs_cur = std.json.Cursor.new(gs_bytes.view_of())
+    let game_time = try { gs_cur.f64_or("gameTime", 0.0)? } catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    let game_mode = try { gs_cur.str_or("gameMode", "")? } catch { std.json.Bad { .. } => "" }
+
+    let active_name = ""
+    let active_gold = 0.0
+    let active_level: u64 = 0
+    let ability_q_level: u64 = 0
+    let ability_w_level: u64 = 0
+    let ability_e_level: u64 = 0
+    let ability_r_level: u64 = 0
+    if !active_json.trim().is_empty() {
+        let a_bytes = std.bytes.of_str(active_json.trim())
+        let a_cur = std.json.Cursor.new(a_bytes.view_of())
+        active_name = try { a_cur.str_or("summonerName", "")? } catch { std.json.Bad { .. } => "" }
+        if active_name.is_empty() {
+            active_name = try { a_cur.str_or("riotIdGameName", "")? } catch { std.json.Bad { .. } => "" }
+        }
+        active_gold = try { a_cur.f64_or("currentGold", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+        active_level = try { a_cur.u64_or("level", 0)? } catch { std.json.Bad { .. } => 0 }
+        if try { a_cur.opt_field("abilities")? } catch { std.json.Bad { .. } => .None } is .Some(ab_cur) {
+            ability_q_level = read_ability_level(ab_cur, "Q")
+            ability_w_level = read_ability_level(ab_cur, "W")
+            ability_e_level = read_ability_level(ab_cur, "E")
+            ability_r_level = read_ability_level(ab_cur, "R")
+        }
+    }
+
+    let players: Vec<LivePlayer> = []
+    let active_champ = ""
+    if !players_json.trim().is_empty() {
+        let p_bytes = std.bytes.of_str(players_json.trim())
+        let p_iter = std.json.Cursor.new(p_bytes.view_of())
+        loop {
+            let elem_opt = try { p_iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(p) = elem_opt else { break }
+            let sname = try { p.str_or("summonerName", "")? } catch { std.json.Bad { .. } => "" }
+            let cname = try { p.str_or("championName", "")? } catch { std.json.Bad { .. } => "" }
+            let raw_cname = try { p.str_or("rawChampionName", "")? } catch { std.json.Bad { .. } => "" }
+            let raw_prefix = "game_character_displayname_"
+            let raw_ckey = if raw_cname.starts_with(raw_prefix) && raw_cname.len() > raw_prefix.len() {
+                raw_cname[raw_prefix.len()..raw_cname.len()].clone()
+            } else {
+                ""
+            }
+            let team = try { p.str_or("team", "")? } catch { std.json.Bad { .. } => "" }
+            let pos = try { p.str_or("position", "")? } catch { std.json.Bad { .. } => "" }
+            let level = try { p.u64_or("level", 1)? } catch { std.json.Bad { .. } => 1 }
+            let is_dead = try { p.bool_or("isDead", false)? } catch { std.json.Bad { .. } => false }
+            let respawn = try { p.f64_or("respawnTimer", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+
+            let kills: u64 = 0
+            let deaths: u64 = 0
+            let assists: u64 = 0
+            let cs: u64 = 0
+            let ward_score: f64 = 0.0
+            if try { p.opt_field("scores")? } catch { std.json.Bad { .. } => .None } is .Some(sc) {
+                kills = try { sc.u64_or("kills", 0)? } catch { std.json.Bad { .. } => 0 }
+                deaths = try { sc.u64_or("deaths", 0)? } catch { std.json.Bad { .. } => 0 }
+                assists = try { sc.u64_or("assists", 0)? } catch { std.json.Bad { .. } => 0 }
+                cs = try { sc.u64_or("creepScore", 0)? } catch { std.json.Bad { .. } => 0 }
+                ward_score = try { sc.f64_or("wardScore", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+            }
+
+            let item_ids: Vec<u64> = []
+            let trinket_id: u64 = 0
+            let item_gold: u64 = 0
+            if try { p.opt_field("items")? } catch { std.json.Bad { .. } => .None } is .Some(items_arr) {
+                let it_iter = items_arr
+                loop {
+                    let it_opt = try { it_iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                    let .Some(it) = it_opt else { break }
+                    let item_id = try { it.u64_or("itemID", 0)? } catch { std.json.Bad { .. } => 0 }
+                    let price = try { it.u64_or("price", 0)? } catch { std.json.Bad { .. } => 0 }
+                    let count_raw = try { it.u64_or("count", 1)? } catch { std.json.Bad { .. } => 1 }
+                    let count = if count_raw == 0 { 1 } else { count_raw }
+                    let slot = try { it.u64_or("slot", 0)? } catch { std.json.Bad { .. } => 0 }
+                    item_gold += price * count
+                    if slot == 6 {
+                        trinket_id = item_id
+                    } else if item_id > 0 && item_ids.len() < 6 {
+                        item_ids.push(item_id)
+                    }
+                }
+            }
+
+            let keystone_id: u64 = 0
+            let primary_style_id: u64 = 0
+            let sub_style_id: u64 = 0
+            if try { p.opt_field("runes")? } catch { std.json.Bad { .. } => .None } is .Some(rc) {
+                if try { rc.opt_field("keystone")? } catch { std.json.Bad { .. } => .None } is .Some(ks) {
+                    keystone_id = try { ks.u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+                }
+                if try { rc.opt_field("primaryRuneTree")? } catch { std.json.Bad { .. } => .None } is .Some(pt) {
+                    primary_style_id = try { pt.u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+                }
+                if try { rc.opt_field("secondaryRuneTree")? } catch { std.json.Bad { .. } => .None } is .Some(st) {
+                    sub_style_id = try { st.u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+                }
+            }
+
+            let spell1_key = ""
+            let spell2_key = ""
+            if try { p.opt_field("summonerSpells")? } catch { std.json.Bad { .. } => .None } is .Some(sp_cur) {
+                spell1_key = read_live_spell_key(sp_cur, "summonerSpellOne")
+                spell2_key = read_live_spell_key(sp_cur, "summonerSpellTwo")
+            }
+
+            let is_active = !active_name.is_empty() && (sname == active_name || sname.starts_with("$active_name#"))
+            if is_active {
+                active_champ = cname.clone()
+                if active_level == 0 {
+                    active_level = level
+                }
+            }
+
+            players.push(LivePlayer {
+                summoner_name: sname,
+                champion_name: cname,
+                raw_champion_key: raw_ckey,
+                team: team,
+                position: pos,
+                level: level,
+                kills: kills,
+                deaths: deaths,
+                assists: assists,
+                creep_score: cs,
+                ward_score: ward_score,
+                item_ids: item_ids,
+                trinket_id: trinket_id,
+                item_gold: item_gold,
+                keystone_id: keystone_id,
+                primary_style_id: primary_style_id,
+                sub_style_id: sub_style_id,
+                spell1_key: spell1_key,
+                spell2_key: spell2_key,
+                is_dead: is_dead,
+                respawn_timer: respawn,
+                is_active_player: is_active,
+            })
+        }
+    }
+
+    if active_level == 0 {
+        active_level = 1
+    }
+
+    let events: Vec<LiveEvent> = []
+    if !events_json.trim().is_empty() {
+        let e_bytes = std.bytes.of_str(events_json.trim())
+        let e_cur = std.json.Cursor.new(e_bytes.view_of())
+        if try { e_cur.opt_field("Events")? } catch { std.json.Bad { .. } => .None } is .Some(arr) {
+            let e_iter = arr
+            loop {
+                let elem_opt = try { e_iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                let .Some(ev) = elem_opt else { break }
+                let ev_id = try { ev.u64_or("EventID", 0)? } catch { std.json.Bad { .. } => 0 }
+                let ev_name = try { ev.str_or("EventName", "")? } catch { std.json.Bad { .. } => "" }
+                let ev_time = try { ev.f64_or("EventTime", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+                let killer = try { ev.str_or("KillerName", "")? } catch { std.json.Bad { .. } => "" }
+                let victim = try { ev.str_or("VictimName", "")? } catch { std.json.Bad { .. } => "" }
+                events.push(LiveEvent {
+                    event_id: ev_id,
+                    event_name: ev_name,
+                    event_time: ev_time,
+                    killer_name: killer,
+                    victim_name: victim,
+                })
+            }
+        }
+    }
+
+    let objectives = compute_objective_timers_for_mode(events.view_of(), game_time, game_mode)
+    .Some(LiveGameState {
+        connected: true,
+        game_time: game_time,
+        game_mode: game_mode,
+        active_player_name: active_name,
+        active_champion_name: active_champ,
+        current_gold: active_gold,
+        active_level: active_level,
+        ability_q_level: ability_q_level,
+        ability_w_level: ability_w_level,
+        ability_e_level: ability_e_level,
+        ability_r_level: ability_r_level,
+        players: players,
+        events: events,
+        objectives: objectives,
+    })
+}
+
+fn live_get(path: str) -> str needs { HttpTransport } fails { HttpError } {
+    let req = HttpRequest {
+        method: HttpMethod.Get,
+        url: "https://127.0.0.1:2999$path",
+        headers: [("Accept", "application/json")],
+        body: "",
+        timeout_secs: 3,
+        insecure_local: true,
+        basic_auth: .None,
+    }
+    let resp = HttpTransport.send(req)?
+    if !resp.is_ok() {
+        fail HttpError {
+            kind: HttpErrorKind.HttpStatus,
+            message: "live client HTTP ${resp.status}",
+            status: resp.status,
+        }
+    }
+    resp.body
+}
+
+pub fn fetch_live_game() -> Option<LiveGameState> needs { HttpTransport } {
+    let gs = try { live_get("/liveclientdata/gamestats")? } catch { HttpError { .. } => { return .None } }
+    let active = try { live_get("/liveclientdata/activeplayer")? } catch { HttpError { .. } => "" }
+    let players = try { live_get("/liveclientdata/playerlist")? } catch { HttpError { .. } => "" }
+    let events = try { live_get("/liveclientdata/eventdata")? } catch { HttpError { .. } => "" }
+    parse_live_game(gs, active, players, events)
+}
+
+// --- 5. Actionable Live Event Formatting & HUD Telemetry ---
+
+pub fn format_live_event_name(raw: str) -> str {
+    if raw == "ChampionKill" {
+        "Elimination"
+    } else if raw == "FirstBlood" {
+        "First Blood"
+    } else if raw == "Multikill" {
+        "Multikill"
+    } else if raw == "Ace" {
+        "Team Ace"
+    } else if raw == "TurretKilled" {
+        "Turret Destroyed"
+    } else if raw == "InhibKilled" {
+        "Inhibitor Destroyed"
+    } else if raw == "InhibRespawningSoon" {
+        "Inhibitor Respawning"
+    } else if raw == "DragonKill" {
+        "Dragon Slain"
+    } else if raw == "BaronKill" {
+        "Baron Slain"
+    } else if raw == "HeraldKill" {
+        "Rift Herald Slain"
+    } else if raw == "HordeKill" {
+        "Voidgrub Slain"
+    } else if raw == "FirstBrick" {
+        "First Turret"
+    } else if raw == "GameStart" {
+        "Match Started"
+    } else if raw == "MinionsSpawning" {
+        "Minions Spawning"
+    } else {
+        raw.clone()
+    }
+}
+
+pub fn format_live_actor(raw: str) -> str {
+    if raw.starts_with("Minion_") {
+        "Minion Wave"
+    } else if raw.starts_with("Turret_") {
+        "Turret"
+    } else if raw.starts_with("SRU_Dragon") {
+        "Dragon"
+    } else if raw.starts_with("SRU_Baron") {
+        "Baron Nashor"
+    } else if raw.starts_with("SRU_RiftHerald") {
+        "Rift Herald"
+    } else if raw.starts_with("SRU_") {
+        "Jungle Monster"
+    } else {
+        raw.clone()
+    }
+}
+
+pub struct GoldDiffSummary {
+    pub blue_item_gold: u64 = 0,
+    pub red_item_gold: u64 = 0,
+    pub blue_est_gold: u64 = 0,
+    pub red_est_gold: u64 = 0,
+    pub item_diff_blue_minus_red: i64 = 0,
+    pub est_diff_blue_minus_red: i64 = 0,
+    pub my_team_is_blue: bool = true,
+}
+
+pub fn estimate_player_gold(p: LivePlayer, game_time: f64, active_unspent_gold: f64) -> u64 {
+    let spent = p.item_gold
+    if p.is_active_player {
+        let unspent = if active_unspent_gold > 0.0 { active_unspent_gold.to_u64() } else { 0 }
+        return spent + unspent
+    }
+    // Passive gold starts at 1:50 (110s) at ~2.04g/s on top of 500g starting gold.
+    let passive_secs = if game_time > 110.0 { game_time - 110.0 } else { 0.0 }
+    let passive_gold = 500 + (passive_secs * 2.04).to_u64()
+    let earned_est = passive_gold + p.kills * 300 + p.assists * 150 + p.creep_score * 21
+    if spent > earned_est { spent } else { earned_est }
+}
+
+pub fn compute_gold_diff(lg: LiveGameState) -> GoldDiffSummary {
+    let blue_item: u64 = 0
+    let red_item: u64 = 0
+    let blue_est: u64 = 0
+    let red_est: u64 = 0
+    let my_blue = true
+
+    for p in lg.players {
+        let eg = estimate_player_gold(p, lg.game_time, lg.current_gold)
+        if p.team == "ORDER" {
+            blue_item += p.item_gold
+            blue_est += eg
+            if p.is_active_player { my_blue = true }
+        } else if p.team == "CHAOS" {
+            red_item += p.item_gold
+            red_est += eg
+            if p.is_active_player { my_blue = false }
+        }
+    }
+
+    GoldDiffSummary {
+        blue_item_gold: blue_item,
+        red_item_gold: red_item,
+        blue_est_gold: blue_est,
+        red_est_gold: red_est,
+        item_diff_blue_minus_red: blue_item.to_i64() - red_item.to_i64(),
+        est_diff_blue_minus_red: blue_est.to_i64() - red_est.to_i64(),
+        my_team_is_blue: my_blue,
+    }
+}
+
+pub struct HudTelemetry {
+    pub active_champ: str = "",
+    pub game_time_secs: u64 = 0,
+    pub blue_kills: u64 = 0,
+    pub red_kills: u64 = 0,
+    pub my_team_is_blue: bool = true,
+    pub kills: u64 = 0,
+    pub deaths: u64 = 0,
+    pub assists: u64 = 0,
+    pub kp_pct: u64 = 0,
+    pub cs: u64 = 0,
+    pub cs_per_min: f64 = 0.0,
+    pub cs_diff: i64 = 0,
+    pub level: u64 = 1,
+    pub level_diff: i64 = 0,
+    pub lane_gold_diff: i64 = 0,
+    pub team_gold_diff: i64 = 0,
+    pub current_gold: u64 = 0,
+    pub recall_label: str = "FARM",
+    pub recall_ready: bool = false,
+    pub has_objectives: bool = false,
+    pub dragon_label: str = "DRG",
+    pub dragon_alive: bool = false,
+    pub dragon_secs: u64 = 300,
+    pub dragon_urgent: bool = false,
+    pub baron_alive: bool = false,
+    pub baron_secs: u64 = 1200,
+    pub baron_urgent: bool = false,
+}
+
+pub fn compute_hud_telemetry(lg: LiveGameState) -> HudTelemetry {
+    let mins = if lg.game_time > 1.0 { lg.game_time / 60.0 } else { 1.0 }
+    let blue_kills: u64 = 0
+    let red_kills: u64 = 0
+    let my_team = "ORDER"
+    let my_pos = ""
+    let my_kills: u64 = 0
+    let my_deaths: u64 = 0
+    let my_assists: u64 = 0
+    let my_cs: u64 = 0
+    let my_lvl: u64 = 1
+    let active_champ = lg.active_champion_name.clone()
+
+    for p in lg.players {
+        if p.team == "ORDER" {
+            blue_kills += p.kills
+        } else if p.team == "CHAOS" {
+            red_kills += p.kills
+        }
+        if p.is_active_player {
+            my_team = p.team.clone()
+            my_pos = p.position.clone()
+            my_kills = p.kills
+            my_deaths = p.deaths
+            my_assists = p.assists
+            my_cs = p.creep_score
+            my_lvl = p.level
+            if active_champ.is_empty() {
+                active_champ = p.champion_name.clone()
+            }
+        }
+    }
+
+    let enemy_team = if my_team == "ORDER" { "CHAOS" } else { "ORDER" }
+    let my_team_kills = if my_team == "ORDER" { blue_kills } else { red_kills }
+    let kp_pct: u64 = if my_team_kills > 0 {
+        let raw_kp = ((my_kills + my_assists) * 100) / my_team_kills
+        if raw_kp > 100 { 100 } else { raw_kp }
+    } else {
+        0
+    }
+
+    // Compare against matching lane opponent when position is known, else enemy team average.
+    let my_est_gold: u64 = 0
+    for p in lg.players {
+        if p.is_active_player {
+            my_est_gold = estimate_player_gold(p, lg.game_time, lg.current_gold)
+            break
+        }
+    }
+    let found_opp = false
+    let opp_cs: u64 = 0
+    let opp_lvl: u64 = 1
+    let opp_est_gold: u64 = 0
+    let enemy_sum_cs: u64 = 0
+    let enemy_sum_lvl: u64 = 0
+    let enemy_sum_gold: u64 = 0
+    let enemy_count: u64 = 0
+
+    for p in lg.players {
+        if p.team == enemy_team {
+            let eg = estimate_player_gold(p, lg.game_time, lg.current_gold)
+            enemy_sum_cs += p.creep_score
+            enemy_sum_lvl += p.level
+            enemy_sum_gold += eg
+            enemy_count += 1
+            if !found_opp && !my_pos.is_empty() && p.position == my_pos {
+                found_opp = true
+                opp_cs = p.creep_score
+                opp_lvl = p.level
+                opp_est_gold = eg
+            }
+        }
+    }
+
+    let ref_cs: i64 = if found_opp {
+        opp_cs.to_i64()
+    } else if enemy_count > 0 {
+        (enemy_sum_cs / enemy_count).to_i64()
+    } else {
+        my_cs.to_i64()
+    }
+    let ref_lvl: i64 = if found_opp {
+        opp_lvl.to_i64()
+    } else if enemy_count > 0 {
+        (enemy_sum_lvl / enemy_count).to_i64()
+    } else {
+        my_lvl.to_i64()
+    }
+    let ref_gold: i64 = if found_opp {
+        opp_est_gold.to_i64()
+    } else if enemy_count > 0 {
+        (enemy_sum_gold / enemy_count).to_i64()
+    } else {
+        my_est_gold.to_i64()
+    }
+    let gsum = compute_gold_diff(lg)
+    let team_gold_diff = if my_team == "ORDER" { gsum.est_diff_blue_minus_red } else { -gsum.est_diff_blue_minus_red }
+
+    let gold = lg.current_gold.to_u64()
+    let recall_ready = gold >= 1300
+    let recall_label = if gold >= 1300 {
+        "BUY READY"
+    } else if gold >= 900 {
+        "COMPONENT"
+    } else {
+        "FARM"
+    }
+
+    let has_objectives = !lg.objectives.is_empty()
+    let dragon_label = "DRG"
+    let dragon_alive = false
+    let dragon_secs: u64 = 300
+    let baron_alive = false
+    let baron_secs: u64 = 1200
+    for o in lg.objectives {
+        if o.name.contains("Dragon") || o.name.contains("Elder") {
+            dragon_label = if o.name.contains("Elder") { "ELDER" } else { "DRG" }
+            dragon_alive = o.alive
+            dragon_secs = o.seconds_remaining.to_u64()
+        } else if o.name.contains("Baron") {
+            baron_alive = o.alive
+            baron_secs = o.seconds_remaining.to_u64()
+        }
+    }
+
+    HudTelemetry {
+        active_champ: active_champ,
+        game_time_secs: lg.game_time.to_u64(),
+        blue_kills: blue_kills,
+        red_kills: red_kills,
+        my_team_is_blue: my_team == "ORDER",
+        kills: my_kills,
+        deaths: my_deaths,
+        assists: my_assists,
+        kp_pct: kp_pct,
+        cs: my_cs,
+        cs_per_min: my_cs.to_f64() / mins,
+        cs_diff: my_cs.to_i64() - ref_cs,
+        level: my_lvl,
+        level_diff: my_lvl.to_i64() - ref_lvl,
+        lane_gold_diff: my_est_gold.to_i64() - ref_gold,
+        team_gold_diff: team_gold_diff,
+        current_gold: gold,
+        recall_label: recall_label,
+        recall_ready: recall_ready,
+        has_objectives: has_objectives,
+        dragon_label: dragon_label,
+        dragon_alive: dragon_alive,
+        dragon_secs: dragon_secs,
+        dragon_urgent: has_objectives && !dragon_alive && dragon_secs <= 45,
+        baron_alive: baron_alive,
+        baron_secs: baron_secs,
+        baron_urgent: has_objectives && !baron_alive && baron_secs <= 45,
+    }
+}
+
+// --- 6. Live Game Scouting (Read-Only Local LCU Roster, Rank & Recent KDA) ---
+
+pub fn clone_player_scouting(sc: PlayerScouting) -> PlayerScouting {
+    PlayerScouting {
+        puuid: sc.puuid.clone(),
+        team: sc.team.clone(),
+        champion_id: sc.champion_id,
+        position: sc.position.clone(),
+        rank_tier: sc.rank_tier.clone(),
+        rank_division: sc.rank_division.clone(),
+        rank_lp: sc.rank_lp,
+        rank_queue: sc.rank_queue.clone(),
+        rank_wins: sc.rank_wins,
+        rank_losses: sc.rank_losses,
+        recent_games: sc.recent_games,
+        recent_wins: sc.recent_wins,
+        recent_kills: sc.recent_kills,
+        recent_deaths: sc.recent_deaths,
+        recent_assists: sc.recent_assists,
+        recent_kda: sc.recent_kda,
+        recent_perfect_kda: sc.recent_perfect_kda,
+        recent_win_rate: sc.recent_win_rate,
+        win_streak: sc.win_streak,
+        champ_games: sc.champ_games,
+        champ_wins: sc.champ_wins,
+        recent_cs_per_min: sc.recent_cs_per_min,
+        recent_game_keys: sc.recent_game_keys.clone(),
+        premade_group_id: sc.premade_group_id,
+        premade_size: sc.premade_size,
+        premade_games_together: sc.premade_games_together,
+        loaded: sc.loaded,
+    }
+}
+
+fn normalize_session_puuid(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t == "00000000-0000-0000-0000-000000000000" {
+        ""
+    } else {
+        t
+    }
+}
+
+fn parse_session_team(team_cur: std.json.Cursor, team_tag: str, mut out: Vec<LiveSessionPlayer>) {
+    let iter = team_cur
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(p) = elem_opt else { break }
+        let puuid = normalize_session_puuid(try { p.str_or("puuid", "")? } catch { std.json.Bad { .. } => "" })
+        let champ_id = try { p.u64_or("championId", 0)? } catch { std.json.Bad { .. } => 0 }
+        let pos = try { p.str_or("selectedPosition", "")? } catch { std.json.Bad { .. } => "" }
+        let is_bot = try { p.bool_or("botPlayer", false)? } catch { std.json.Bad { .. } => false }
+        if champ_id > 0 || !puuid.is_empty() {
+            out.push(LiveSessionPlayer {
+                puuid: puuid,
+                team: team_tag.clone(),
+                champion_id: champ_id,
+                position: pos.trim(),
+                is_bot: is_bot,
+            })
+        }
+    }
+}
+
+pub fn parse_gameflow_session_roster(json: str) -> Option<LiveSessionRoster> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Some(gd) = (try { cur.opt_field("gameData")? } catch { std.json.Bad { .. } => .None }) else {
+        return .None
+    }
+    let game_id = try { gd.u64_or("gameId", 0)? } catch { std.json.Bad { .. } => 0 }
+    let players: Vec<LiveSessionPlayer> = []
+    if try { gd.opt_field("teamOne")? } catch { std.json.Bad { .. } => .None } is .Some(t1) {
+        parse_session_team(t1, "ORDER", mut players)
+    }
+    if try { gd.opt_field("teamTwo")? } catch { std.json.Bad { .. } => .None } is .Some(t2) {
+        parse_session_team(t2, "CHAOS", mut players)
+    }
+    if players.is_empty() {
+        return .None
+    }
+    .Some(LiveSessionRoster {
+        game_id: game_id,
+        players: players,
+    })
+}
+
+pub fn fetch_gameflow_session_roster(creds: LcuCredentials) -> Option<LiveSessionRoster> needs { HttpTransport } {
+    let resp = try { lcu_request(creds, HttpMethod.Get, "/lol-gameflow/v1/session", "")? } catch {
+        HttpError { .. } => { return .None },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    parse_gameflow_session_roster(resp.body)
+}
+
+fn is_valid_rank_tier(tier: str) -> bool {
+    let u = std.text.upper(tier.trim())
+    !u.is_empty() && u != "NONE" && u != "UNRANKED" && u != "NA"
+}
+
+fn is_apex_tier(tier: str) -> bool {
+    let u = std.text.upper(tier.trim())
+    u == "MASTER" || u == "GRANDMASTER" || u == "CHALLENGER"
+}
+
+fn normalize_rank_division(tier: str, div: str) -> str {
+    if is_apex_tier(tier) {
+        return ""
+    }
+    let u = std.text.upper(div.trim())
+    if u.is_empty() || u == "NA" || u == "NONE" {
+        ""
+    } else {
+        u
+    }
+}
+
+fn apply_ranked_queue_obj(q: std.json.Cursor, queue_label: str, mut scout: PlayerScouting) -> bool {
+    let tier = std.text.upper((try { q.str_or("tier", "")? } catch { std.json.Bad { .. } => "" }).trim())
+    if !is_valid_rank_tier(tier) {
+        return false
+    }
+    let div_raw = try { q.str_or("division", "")? } catch { std.json.Bad { .. } => "" }
+    scout.rank_tier = tier.clone()
+    scout.rank_division = normalize_rank_division(tier, div_raw)
+    scout.rank_lp = try { q.u64_or("leaguePoints", 0)? } catch { std.json.Bad { .. } => 0 }
+    scout.rank_queue = queue_label.clone()
+    scout.rank_wins = try { q.u64_or("wins", 0)? } catch { std.json.Bad { .. } => 0 }
+    scout.rank_losses = try { q.u64_or("losses", 0)? } catch { std.json.Bad { .. } => 0 }
+    true
+}
+
+fn apply_prev_season_obj(q: std.json.Cursor, mut scout: PlayerScouting) -> bool {
+    let end_tier = std.text.upper((try { q.str_or("previousSeasonEndTier", "")? } catch { std.json.Bad { .. } => "" }).trim())
+    if is_valid_rank_tier(end_tier) {
+        let end_div = try { q.str_or("previousSeasonEndDivision", "")? } catch { std.json.Bad { .. } => "" }
+        scout.rank_tier = end_tier.clone()
+        scout.rank_division = normalize_rank_division(end_tier, end_div)
+        scout.rank_lp = 0
+        scout.rank_queue = "PREV"
+        return true
+    }
+    let hi_prev_tier = std.text.upper((try { q.str_or("previousSeasonHighestTier", "")? } catch { std.json.Bad { .. } => "" }).trim())
+    if is_valid_rank_tier(hi_prev_tier) {
+        let hi_prev_div = try { q.str_or("previousSeasonHighestDivision", "")? } catch { std.json.Bad { .. } => "" }
+        scout.rank_tier = hi_prev_tier.clone()
+        scout.rank_division = normalize_rank_division(hi_prev_tier, hi_prev_div)
+        scout.rank_lp = 0
+        scout.rank_queue = "PREV"
+        return true
+    }
+    let hi_tier = std.text.upper((try { q.str_or("highestTier", "")? } catch { std.json.Bad { .. } => "" }).trim())
+    if is_valid_rank_tier(hi_tier) {
+        let hi_div = try { q.str_or("highestDivision", "")? } catch { std.json.Bad { .. } => "" }
+        scout.rank_tier = hi_tier.clone()
+        scout.rank_division = normalize_rank_division(hi_tier, hi_div)
+        scout.rank_lp = 0
+        scout.rank_queue = "PREV"
+        return true
+    }
+    false
+}
+
+pub fn parse_lcu_ranked_stats(json: str, mut scout: PlayerScouting) {
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    if try { cur.opt_field("queueMap")? } catch { std.json.Bad { .. } => .None } is .Some(qm) {
+        let solo_opt = try { qm.opt_field("RANKED_SOLO_5x5")? } catch { std.json.Bad { .. } => .None }
+        let flex_opt = try { qm.opt_field("RANKED_FLEX_SR")? } catch { std.json.Bad { .. } => .None }
+        if solo_opt is .Some(sq) {
+            if apply_ranked_queue_obj(sq, "SOLO", mut scout) {
+                return
+            }
+        }
+        if flex_opt is .Some(fq) {
+            if apply_ranked_queue_obj(fq, "FLEX", mut scout) {
+                return
+            }
+        }
+        if solo_opt is .Some(sq2) {
+            if apply_prev_season_obj(sq2, mut scout) {
+                return
+            }
+        }
+        if flex_opt is .Some(fq2) {
+            let _ = apply_prev_season_obj(fq2, mut scout)
+        }
+        return
+    }
+
+    if try { cur.opt_field("queues")? } catch { std.json.Bad { .. } => .None } is .Some(arr) {
+        let got_solo = false
+        let got_flex = false
+        let flex_sc = PlayerScouting {}
+        let got_solo_prev = false
+        let solo_prev = PlayerScouting {}
+        let got_flex_prev = false
+        let flex_prev = PlayerScouting {}
+        let iter = arr
+        loop {
+            let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+            let .Some(q) = elem_opt else { break }
+            let qt = try { q.str_or("queueType", "")? } catch { std.json.Bad { .. } => "" }
+            if qt == "RANKED_SOLO_5x5" {
+                if apply_ranked_queue_obj(q, "SOLO", mut scout) {
+                    got_solo = true
+                    break
+                }
+                let p = PlayerScouting {}
+                if apply_prev_season_obj(q, mut p) {
+                    solo_prev = p
+                    got_solo_prev = true
+                }
+            } else if qt == "RANKED_FLEX_SR" {
+                let f = PlayerScouting {}
+                if apply_ranked_queue_obj(q, "FLEX", mut f) {
+                    flex_sc = f
+                    got_flex = true
+                } else {
+                    let fp = PlayerScouting {}
+                    if apply_prev_season_obj(q, mut fp) {
+                        flex_prev = fp
+                        got_flex_prev = true
+                    }
+                }
+            }
+        }
+        if !got_solo {
+            let picked: Option<PlayerScouting> = if got_flex {
+                .Some(flex_sc)
+            } else if got_solo_prev {
+                .Some(solo_prev)
+            } else if got_flex_prev {
+                .Some(flex_prev)
+            } else {
+                .None
+            }
+            if picked is .Some(p) {
+                scout.rank_tier = p.rank_tier
+                scout.rank_division = p.rank_division
+                scout.rank_lp = p.rank_lp
+                scout.rank_queue = p.rank_queue
+                scout.rank_wins = p.rank_wins
+                scout.rank_losses = p.rank_losses
+            }
+        }
+    }
+}
+
+pub fn parse_lcu_match_history_kda(json: str, mut scout: PlayerScouting) {
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Some(games_obj) = (try { cur.opt_field("games")? } catch { std.json.Bad { .. } => .None }) else {
+        return
+    }
+    let .Some(games_arr) = (try { games_obj.opt_field("games")? } catch { std.json.Bad { .. } => .None }) else {
+        return
+    }
+
+    let games_cnt: u64 = 0
+    let wins_cnt: u64 = 0
+    let kills_sum: u64 = 0
+    let deaths_sum: u64 = 0
+    let assists_sum: u64 = 0
+    let cs_sum: u64 = 0
+    let dur_sum: u64 = 0
+    let streak: i64 = 0
+    let streak_open = true
+    let champ_games: u64 = 0
+    let champ_wins: u64 = 0
+    let game_keys: Vec<str> = []
+
+    let iter = games_arr
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+        let .Some(g) = elem_opt else { break }
+        let game_id = try { g.u64_or("gameId", 0)? } catch { std.json.Bad { .. } => 0 }
+        let dur = try { g.u64_or("gameDuration", 0)? } catch { std.json.Bad { .. } => 0 }
+        // Skip remakes (< 4 minutes)
+        if dur > 0 && dur < 240 {
+            continue
+        }
+        let .Some(parts) = (try { g.opt_field("participants")? } catch { std.json.Bad { .. } => .None }) else {
+            continue
+        }
+        let p_iter = parts
+        let .Some(p0) = (try { p_iter.next_elem()? } catch { std.json.Bad { .. } => .None }) else {
+            continue
+        }
+        let .Some(st) = (try { p0.opt_field("stats")? } catch { std.json.Bad { .. } => .None }) else {
+            continue
+        }
+        let k = try { st.u64_or("kills", 0)? } catch { std.json.Bad { .. } => 0 }
+        let d = try { st.u64_or("deaths", 0)? } catch { std.json.Bad { .. } => 0 }
+        let a = try { st.u64_or("assists", 0)? } catch { std.json.Bad { .. } => 0 }
+        let w = try { st.bool_or("win", false)? } catch { std.json.Bad { .. } => false }
+        let lane_cs = try { st.u64_or("totalMinionsKilled", 0)? } catch { std.json.Bad { .. } => 0 }
+        let jgl_cs = try { st.u64_or("neutralMinionsKilled", 0)? } catch { std.json.Bad { .. } => 0 }
+        let p_champ_id = try { p0.u64_or("championId", 0)? } catch { std.json.Bad { .. } => 0 }
+        let p_team_id = try { p0.u64_or("teamId", 0)? } catch { std.json.Bad { .. } => 0 }
+
+        if game_id > 0 {
+            let gkey = if p_team_id > 0 { "$game_id:$p_team_id" } else { "$game_id" }
+            if !game_keys.contains(gkey) {
+                game_keys.push(gkey)
+            }
+        }
+
+        games_cnt += 1
+        if w {
+            wins_cnt += 1
+        }
+        if streak_open {
+            if games_cnt == 1 {
+                streak = if w { 1 } else { -1 }
+            } else if w && streak > 0 {
+                streak += 1
+            } else if !w && streak < 0 {
+                streak -= 1
+            } else {
+                streak_open = false
+            }
+        }
+        if scout.champion_id > 0 && p_champ_id == scout.champion_id {
+            champ_games += 1
+            if w {
+                champ_wins += 1
+            }
+        }
+        if dur >= 240 {
+            cs_sum += lane_cs + jgl_cs
+            dur_sum += dur
+        }
+        kills_sum += k
+        deaths_sum += d
+        assists_sum += a
+    }
+
+    scout.recent_games = games_cnt
+    scout.recent_wins = wins_cnt
+    scout.recent_kills = kills_sum
+    scout.recent_deaths = deaths_sum
+    scout.recent_assists = assists_sum
+    scout.win_streak = streak
+    scout.champ_games = champ_games
+    scout.champ_wins = champ_wins
+    scout.recent_game_keys = game_keys
+    scout.recent_cs_per_min = if dur_sum > 0 {
+        cs_sum.to_f64() / (dur_sum.to_f64() / 60.0)
+    } else {
+        0.0
+    }
+    if games_cnt > 0 {
+        scout.recent_win_rate = wins_cnt.to_f64() / games_cnt.to_f64()
+        let ka = (kills_sum + assists_sum).to_f64()
+        if deaths_sum == 0 {
+            scout.recent_perfect_kda = (kills_sum + assists_sum) > 0
+            scout.recent_kda = ka
+        } else {
+            scout.recent_perfect_kda = false
+            scout.recent_kda = ka / deaths_sum.to_f64()
+        }
+    } else {
+        scout.recent_win_rate = 0.0
+        scout.recent_perfect_kda = false
+        scout.recent_kda = 0.0
+    }
+}
+
+fn count_shared_game_keys(a: [str], b: [str]) -> u64 {
+    let shared: u64 = 0
+    for ak in a {
+        let a_gid = ak.split(":")[0]
+        let a_has_team = ak.contains(":")
+        let matched = false
+        for bk in b {
+            if ak == bk {
+                matched = true
+                break
+            }
+            if !a_has_team || !bk.contains(":") {
+                let b_gid = bk.split(":")[0]
+                if !a_gid.is_empty() && a_gid == b_gid {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            shared += 1
+        }
+    }
+    shared
+}
+
+fn find_root(parent: [u64], x: u64) -> u64 {
+    let cur = x
+    loop {
+        if parent[cur] == cur {
+            return cur
+        }
+        cur = parent[cur]
+    }
+}
+
+pub fn assign_premade_groups(mut players: Vec<PlayerScouting>) {
+    let n = players.len()
+    if n < 2 {
+        return
+    }
+    let parent: Vec<u64> = []
+    let max_shared: Vec<u64> = []
+    for i in 0..n {
+        parent.push(i)
+        max_shared.push(0)
+        players[i].premade_group_id = 0
+        players[i].premade_size = 0
+        players[i].premade_games_together = 0
+    }
+
+    for i in 0..n {
+        if players[i].recent_game_keys.is_empty() {
+            continue
+        }
+        for j in (i + 1)..n {
+            if players[j].recent_game_keys.is_empty() {
+                continue
+            }
+            if players[i].team != players[j].team || players[i].team.is_empty() {
+                continue
+            }
+            let shared = count_shared_game_keys(
+                players[i].recent_game_keys.view_of(),
+                players[j].recent_game_keys.view_of(),
+            )
+            if shared >= 2 {
+                let ri = find_root(parent.view_of(), i)
+                let rj = find_root(parent.view_of(), j)
+                if ri != rj {
+                    if ri < rj {
+                        parent[rj] = ri
+                    } else {
+                        parent[ri] = rj
+                    }
+                }
+                if shared > max_shared[i] {
+                    max_shared[i] = shared
+                }
+                if shared > max_shared[j] {
+                    max_shared[j] = shared
+                }
+            }
+        }
+    }
+
+    let root_sizes: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let r = find_root(parent.view_of(), i)
+        let prev = root_sizes.lookup(r) ?? 0
+        root_sizes.insert(r, prev + 1)
+    }
+
+    // Assign 1-based group IDs per team so each team shows A, B, ... cleanly.
+    let order_next_gid: u64 = 1
+    let chaos_next_gid: u64 = 1
+    let root_gid: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let r = find_root(parent.view_of(), i)
+        let sz = root_sizes.lookup(r) ?? 0
+        if sz < 2 {
+            continue
+        }
+        let gid = match root_gid.lookup(r) {
+            .Some(existing) => existing,
+            .None => {
+                let next_id = if players[i].team == "ORDER" {
+                    let id = order_next_gid
+                    order_next_gid += 1
+                    id
+                } else {
+                    let id = chaos_next_gid
+                    chaos_next_gid += 1
+                    id
+                }
+                root_gid.insert(r, next_id)
+                next_id
+            },
+        }
+        players[i].premade_group_id = gid
+        players[i].premade_size = sz
+        players[i].premade_games_together = max_shared[i]
+    }
+}
+
+pub fn premade_group_letter(group_id: u64) -> str {
+    match group_id {
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        4 => "D",
+        _ => "",
+    }
+}
+
+pub fn format_premade_badge(sc: PlayerScouting) -> str {
+    if sc.premade_size < 2 {
+        return ""
+    }
+    let letter = premade_group_letter(sc.premade_group_id)
+    let base = if sc.premade_size == 2 {
+        "DUO"
+    } else if sc.premade_size == 3 {
+        "TRIO"
+    } else if sc.premade_size == 4 {
+        "4-PRE"
+    } else {
+        "5-PRE"
+    }
+    if sc.premade_size >= 5 || letter.is_empty() {
+        base
+    } else {
+        "$base $letter"
+    }
+}
+
+pub fn format_team_premade_summary(players: [PlayerScouting]) -> str {
+    let seen_gids: Vec<u64> = []
+    let parts: Vec<str> = []
+    for p in players {
+        if p.premade_size < 2 || p.premade_group_id == 0 {
+            continue
+        }
+        if seen_gids.contains(p.premade_group_id) {
+            continue
+        }
+        seen_gids.push(p.premade_group_id)
+        let lbl = if p.premade_size == 2 {
+            "DUO"
+        } else if p.premade_size == 3 {
+            "TRIO"
+        } else if p.premade_size == 4 {
+            "4-PRE"
+        } else {
+            "5-PRE"
+        }
+        parts.push(lbl)
+    }
+    if parts.is_empty() {
+        ""
+    } else {
+        std.text.join(parts, " + ")
+    }
+}
+
+fn rank_tier_base_score(tier: str) -> Option<u64> {
+    let u = std.text.upper(tier.trim())
+    if u == "IRON" {
+        .Some(0)
+    } else if u == "BRONZE" {
+        .Some(4)
+    } else if u == "SILVER" {
+        .Some(8)
+    } else if u == "GOLD" {
+        .Some(12)
+    } else if u == "PLATINUM" {
+        .Some(16)
+    } else if u == "EMERALD" {
+        .Some(20)
+    } else if u == "DIAMOND" {
+        .Some(24)
+    } else if u == "MASTER" {
+        .Some(28)
+    } else if u == "GRANDMASTER" {
+        .Some(29)
+    } else if u == "CHALLENGER" {
+        .Some(30)
+    } else {
+        .None
+    }
+}
+
+fn rank_division_offset(div: str) -> u64 {
+    let u = std.text.upper(div.trim())
+    if u == "I" {
+        3
+    } else if u == "II" {
+        2
+    } else if u == "III" {
+        1
+    } else {
+        0
+    }
+}
+
+fn rank_score_to_tier_label(score: u64) -> (str, str) {
+    if score >= 30 {
+        return ("CHALLENGER", "CHAL")
+    }
+    if score == 29 {
+        return ("GRANDMASTER", "GM")
+    }
+    if score == 28 {
+        return ("MASTER", "MASTER")
+    }
+    let tier_idx = score / 4
+    let div_idx = score % 4
+    let (tier_full, tier_short) = match tier_idx {
+        0 => ("IRON", "IRON"),
+        1 => ("BRONZE", "BRONZE"),
+        2 => ("SILVER", "SILVER"),
+        3 => ("GOLD", "GOLD"),
+        4 => ("PLATINUM", "PLAT"),
+        5 => ("EMERALD", "EMER"),
+        _ => ("DIAMOND", "DIAM"),
+    }
+    let div_lbl = match div_idx {
+        3 => "I",
+        2 => "II",
+        1 => "III",
+        _ => "IV",
+    }
+    (tier_full, "$tier_short $div_lbl")
+}
+
+pub fn compute_team_avg_rank(players: [PlayerScouting]) -> (str, str) {
+    let sum: u64 = 0
+    let count: u64 = 0
+    for p in players {
+        if rank_tier_base_score(p.rank_tier) is .Some(base) {
+            let score = if base >= 28 {
+                base
+            } else {
+                base + rank_division_offset(p.rank_division)
+            }
+            sum += score
+            count += 1
+        }
+    }
+    if count == 0 {
+        return ("", "")
+    }
+    let avg_score = (sum + (count / 2)) / count
+    rank_score_to_tier_label(avg_score)
+}
+
+pub fn fetch_live_scouting(creds: LcuCredentials) -> (u64, Vec<PlayerScouting>) needs { HttpTransport } {
+    let .Some(roster) = fetch_gameflow_session_roster(creds.clone()) else {
+        return (0, [])
+    }
+    let out: Vec<PlayerScouting> = []
+    for p in roster.players {
+        let sc = PlayerScouting {
+            puuid: p.puuid.clone(),
+            team: p.team.clone(),
+            champion_id: p.champion_id,
+            position: p.position.clone(),
+            loaded: true,
+        }
+        if !p.is_bot && !p.puuid.is_empty() {
+            let rk_path = "/lol-ranked/v1/ranked-stats/${p.puuid}"
+            let rk_opt: Option<HttpResponse> = try {
+                .Some(lcu_request(creds.clone(), HttpMethod.Get, rk_path, "")?)
+            } catch {
+                HttpError { .. } => .None,
+            }
+            if rk_opt is .Some(rk_resp) {
+                if rk_resp.is_ok() {
+                    parse_lcu_ranked_stats(rk_resp.body, mut sc)
+                }
+            }
+            let mh_path = "/lol-match-history/v1/products/lol/${p.puuid}/matches?begIndex=0&endIndex=19"
+            let mh_opt: Option<HttpResponse> = try {
+                .Some(lcu_request(creds.clone(), HttpMethod.Get, mh_path, "")?)
+            } catch {
+                HttpError { .. } => .None,
+            }
+            if mh_opt is .Some(mh_resp) {
+                if mh_resp.is_ok() {
+                    parse_lcu_match_history_kda(mh_resp.body, mut sc)
+                }
+            }
+        }
+        out.push(sc)
+    }
+    assign_premade_groups(mut out)
+    for i in 0..out.len() {
+        out[i].recent_game_keys.clear()
+    }
+    (roster.game_id, out)
+}
+
+fn short_rank_tier(tier: str) -> str {
+    let u = std.text.upper(tier.trim())
+    if u == "PLATINUM" {
+        "PLAT"
+    } else if u == "EMERALD" {
+        "EMER"
+    } else if u == "DIAMOND" {
+        "DIAM"
+    } else if u == "GRANDMASTER" {
+        "GM"
+    } else if u == "CHALLENGER" {
+        "CHAL"
+    } else {
+        u
+    }
+}
+
+pub fn format_rank_badge(sc: PlayerScouting) -> str {
+    if !is_valid_rank_tier(sc.rank_tier) {
+        return "UNRANKED"
+    }
+    let tier = short_rank_tier(sc.rank_tier)
+    let div = normalize_rank_division(sc.rank_tier, sc.rank_division)
+    let prefix = if sc.rank_queue == "FLEX" {
+        "FLEX "
+    } else if sc.rank_queue == "PREV" {
+        "PREV "
+    } else {
+        ""
+    }
+    let core = if div.is_empty() { tier } else { "$tier $div" }
+    if sc.rank_queue == "PREV" {
+        "$prefix$core"
+    } else if is_apex_tier(sc.rank_tier) {
+        "$prefix$core ${sc.rank_lp}LP"
+    } else {
+        "$prefix$core · ${sc.rank_lp}LP"
+    }
+}
+
+pub fn format_kda_ratio(kills: u64, deaths: u64, assists: u64) -> str {
+    let ka = kills + assists
+    if deaths == 0 {
+        if ka > 0 {
+            return "Perfect"
+        }
+        return "0.00"
+    }
+    let scaled = (ka.to_f64() / deaths.to_f64()) * 100.0
+    let t = (scaled + 0.5).to_u64()
+    let f = t % 100
+    if f < 10 { "${t / 100}.0${f}" } else { "${t / 100}.${f}" }
+}
+
+fn format_f64_1_lcu(val: f64) -> str {
+    if val < 0.0 {
+        let t = (-val * 10.0 + 0.5).to_u64()
+        if t == 0 { "0.0" } else { "-${t / 10}.${t % 10}" }
+    } else {
+        let t = (val * 10.0 + 0.5).to_u64()
+        "${t / 10}.${t % 10}"
+    }
+}
+
+pub fn compute_player_tags(sc: PlayerScouting) -> Vec<PlayerTag> {
+    let out: Vec<PlayerTag> = []
+    if sc.win_streak >= 3 && out.len() < 2 {
+        out.push(PlayerTag { label: "HOT ${sc.win_streak}W", tone: 1u8 })
+    } else if sc.win_streak <= -3 && out.len() < 2 {
+        out.push(PlayerTag { label: "COLD ${0 - sc.win_streak}L", tone: 5u8 })
+    }
+    if sc.champ_games >= 5 && sc.champ_wins * 100 >= sc.champ_games * 55 && out.len() < 2 {
+        out.push(PlayerTag { label: "MAIN ${sc.champ_games}G", tone: 2u8 })
+    } else if sc.recent_games >= 10 && sc.champ_games == 0 && out.len() < 2 {
+        out.push(PlayerTag { label: "FIRST TIME", tone: 4u8 })
+    }
+    if sc.recent_games >= 6 && sc.recent_win_rate >= 0.62 && out.len() < 2 {
+        out.push(PlayerTag { label: "HIGH WR", tone: 1u8 })
+    } else if sc.recent_games >= 6 && sc.recent_win_rate <= 0.38 && out.len() < 2 {
+        out.push(PlayerTag { label: "LOW WR", tone: 5u8 })
+    }
+    if sc.recent_games >= 5 && (sc.recent_perfect_kda || sc.recent_kda >= 3.5) && out.len() < 2 {
+        out.push(PlayerTag { label: "HIGH KDA", tone: 2u8 })
+    }
+    if sc.recent_games >= 5 && sc.recent_cs_per_min >= 7.5 && out.len() < 2 {
+        out.push(PlayerTag { label: "CS ${format_f64_1_lcu(sc.recent_cs_per_min)}", tone: 3u8 })
+    }
+    out
+}

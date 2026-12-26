@@ -1,0 +1,2 @@
+f1686c31dc8f383a90ce1391f6906f1b7cc94d0f8c2b2f283e70b675b72ff260  lolalolxd.exe
+5dd5ed9dcd48dc125ad12bb9804eed49f577a152bcda287321ae0f17d67c20b7  lolalolxd-cli.exe

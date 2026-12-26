@@ -1,0 +1,204 @@
+namespace lolalolxd
+
+fn assert_no_zone_overlap_for_res(screen_w: f32, screen_h: f32) {
+    let hud_w: f32 = 460.0
+    let hud_h: f32 = 142.0
+    let zones = lol_protected_zones(screen_w, screen_h)
+    assert zones.len() == 7
+
+    let anchors: Vec<HudAnchor> = [
+        HudAnchor.TopLeft,
+        HudAnchor.TopCenter,
+        HudAnchor.TopRight,
+        HudAnchor.BottomLeft,
+    ]
+    for a in anchors {
+        let (x, y, shifted) = resolve_safe_hud_origin(a, hud_w, hud_h, screen_w, screen_h, true)
+        assert shifted
+        assert x >= 8.0
+        assert y >= 8.0
+        assert x + hud_w <= screen_w - 8.0
+        assert y + hud_h <= screen_h - 8.0
+        let hud_rect = UiRect { x: x, y: y, w: hud_w, h: hud_h }
+        for z in zones {
+            assert !rects_overlap(hud_rect, z.rect)
+        }
+    }
+}
+
+test "resolve_safe_hud_origin avoids all 7 zones across resolutions" {
+    assert_no_zone_overlap_for_res(1920.0, 1080.0)
+    assert_no_zone_overlap_for_res(2560.0, 1440.0)
+    assert_no_zone_overlap_for_res(3840.0, 2160.0)
+}
+
+test "resolve_safe_hud_origin unshifted when avoid_game_ui is false" {
+    let (tl_x, tl_y, tl_shifted) = resolve_safe_hud_origin(HudAnchor.TopLeft, 460.0, 142.0, 1920.0, 1080.0, false)
+    assert tl_x == 24.0
+    assert tl_y == 24.0
+    assert !tl_shifted
+
+    let (tc_x, tc_y, tc_shifted) = resolve_safe_hud_origin(HudAnchor.TopCenter, 460.0, 142.0, 1920.0, 1080.0, false)
+    assert tc_x == 730.0
+    assert tc_y == 18.0
+    assert !tc_shifted
+
+    let (tr_x, tr_y, tr_shifted) = resolve_safe_hud_origin(HudAnchor.TopRight, 460.0, 142.0, 1920.0, 1080.0, false)
+    assert tr_x == 1436.0
+    assert tr_y == 24.0
+    assert !tr_shifted
+
+    let (bl_x, bl_y, bl_shifted) = resolve_safe_hud_origin(HudAnchor.BottomLeft, 460.0, 142.0, 1920.0, 1080.0, false)
+    assert bl_x == 24.0
+    assert bl_y == 914.0
+    assert !bl_shifted
+}
+
+test "compute_level_up_prompt no unspent points" {
+    let lg = LiveGameState {
+        active_level: 3,
+        ability_q_level: 1,
+        ability_w_level: 1,
+        ability_e_level: 1,
+        ability_r_level: 0,
+    }
+    let order: Vec<str> = ["Q", "W", "E", "Q", "Q", "R"]
+    let max_order: Vec<str> = ["Q", "W", "E"]
+    let prompt = compute_level_up_prompt(lg, order.view_of(), max_order.view_of())
+    assert !prompt.has_unspent
+    assert prompt.unspent_points == 0
+    assert prompt.recommended_key == ""
+    assert prompt.next_rank == 0
+}
+
+test "compute_level_up_prompt prioritizes R at level 6" {
+    let lg = LiveGameState {
+        active_level: 6,
+        ability_q_level: 2,
+        ability_w_level: 2,
+        ability_e_level: 1,
+        ability_r_level: 0,
+    }
+    let order: Vec<str> = ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W", "R"]
+    let max_order: Vec<str> = ["Q", "W", "E"]
+    let prompt = compute_level_up_prompt(lg, order.view_of(), max_order.view_of())
+    assert prompt.has_unspent
+    assert prompt.unspent_points == 1
+    assert prompt.recommended_key == "R"
+    assert prompt.next_rank == 1
+}
+
+test "compute_level_up_prompt normal Q W E ordering" {
+    let order: Vec<str> = ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "W"]
+    let max_order: Vec<str> = ["Q", "W", "E"]
+
+    let lg1 = LiveGameState {
+        active_level: 1,
+        ability_q_level: 0,
+        ability_w_level: 0,
+        ability_e_level: 0,
+        ability_r_level: 0,
+    }
+    let p1 = compute_level_up_prompt(lg1, order.view_of(), max_order.view_of())
+    assert p1.has_unspent
+    assert p1.recommended_key == "Q"
+    assert p1.next_rank == 1
+
+    let lg4 = LiveGameState {
+        active_level: 4,
+        ability_q_level: 1,
+        ability_w_level: 1,
+        ability_e_level: 1,
+        ability_r_level: 0,
+    }
+    let p4 = compute_level_up_prompt(lg4, order.view_of(), max_order.view_of())
+    assert p4.has_unspent
+    assert p4.recommended_key == "Q"
+    assert p4.next_rank == 2
+
+    let lg8 = LiveGameState {
+        active_level: 8,
+        ability_q_level: 4,
+        ability_w_level: 1,
+        ability_e_level: 1,
+        ability_r_level: 1,
+    }
+    let p8 = compute_level_up_prompt(lg8, order.view_of(), max_order.view_of())
+    assert p8.has_unspent
+    assert p8.recommended_key == "W"
+    assert p8.next_rank == 2
+}
+
+test "compute_level_up_prompt respects max rank caps" {
+    // Next slot in order is Q, but Q is already at cap 5 -> should pick most-behind (W).
+    let lg_q_capped = LiveGameState {
+        active_level: 10,
+        ability_q_level: 5,
+        ability_w_level: 2,
+        ability_e_level: 1,
+        ability_r_level: 1,
+    }
+    let order_q: Vec<str> = ["Q", "W", "E", "Q", "Q", "R", "Q", "W", "Q", "Q"]
+    let max_order: Vec<str> = ["Q", "W", "E"]
+    let p_q = compute_level_up_prompt(lg_q_capped, order_q.view_of(), max_order.view_of())
+    assert p_q.has_unspent
+    assert p_q.recommended_key == "W"
+    assert p_q.next_rank == 3
+
+    // R is already at cap 3 -> must NOT recommend R even if target_r > 3.
+    let lg_r_capped = LiveGameState {
+        active_level: 17,
+        ability_q_level: 5,
+        ability_w_level: 5,
+        ability_e_level: 3,
+        ability_r_level: 3,
+    }
+    let order_r: Vec<str> = ["R", "R", "R", "R", "Q", "Q", "Q", "Q", "Q", "W", "W", "W", "W", "W", "E", "E", "E"]
+    let p_r = compute_level_up_prompt(lg_r_capped, order_r.view_of(), max_order.view_of())
+    assert p_r.has_unspent
+    assert p_r.recommended_key == "E"
+    assert p_r.next_rank == 4
+}
+
+test "compute_level_up_prompt falls back to skill_max" {
+    let lg = LiveGameState {
+        active_level: 12,
+        ability_q_level: 5,
+        ability_w_level: 3,
+        ability_e_level: 1,
+        ability_r_level: 2,
+    }
+    let empty_order: Vec<str> = []
+    let max_order: Vec<str> = ["Q", "E", "W"]
+    let p = compute_level_up_prompt(lg, empty_order.view_of(), max_order.view_of())
+    assert p.has_unspent
+    assert p.unspent_points == 1
+    assert p.recommended_key == "E"
+    assert p.next_rank == 2
+}
+
+test "resolve_matchup_overlay_rect centers cleanly across resolutions" {
+    let r1080 = resolve_matchup_overlay_rect(1920.0, 1080.0)
+    assert r1080.w == 1480.0
+    assert r1080.h == 820.0
+    assert r1080.x == 220.0
+    assert r1080.y >= 8.0 && r1080.y + r1080.h <= 1080.0
+
+    let r1440 = resolve_matchup_overlay_rect(2560.0, 1440.0)
+    assert r1440.w == 1480.0
+    assert r1440.h == 820.0
+    assert r1440.x == 540.0
+
+    let r4k = resolve_matchup_overlay_rect(3840.0, 2160.0)
+    assert r4k.w == 1480.0
+    assert r4k.h == 820.0
+    assert r4k.x == 1180.0
+
+    let r_small = resolve_matchup_overlay_rect(1280.0, 720.0)
+    assert r_small.w <= 1280.0 - 48.0
+    assert r_small.h <= 720.0 - 64.0
+    assert r_small.x >= 8.0
+    assert r_small.y >= 8.0
+    assert r_small.x + r_small.w <= 1280.0 - 8.0
+    assert r_small.y + r_small.h <= 720.0 - 8.0
+}
