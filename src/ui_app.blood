@@ -2609,8 +2609,12 @@ fn draw_top_command_bar(s: AppState, mut v: ui.View<Msg>) {
     v.col("top_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         v.row("top_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center }) { mut v =>
             v.row("brand", ui.Box { w: .Fixed { pt: 206.0 }, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                draw_portrait_frame(mut v, "crest", tex_opt(s.main_textures, "local:crest"), "B", 28.0, ui.Color.clear(), 6.0)
-                v.text("word", "BLOOD", word_st)
+                draw_portrait_frame(mut v, "crest", tex_opt(s.main_textures, "local:crest"), "L", 28.0, ui.Color.clear(), 6.0)
+                let word_lol_st = st_cap_text(mut v, font_display(21.0), col_gold_hi())
+                v.row("word", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                    v.text("w_lol", "lol", word_lol_st)
+                    v.text("w_rest", "alolxd", word_st)
+                }
                 if !s.patch.is_empty() {
                     draw_sharp_tag(mut v, "pt", s.patch, col_ink_muted(), col_elev(), ui.Color.clear())
                 }
@@ -2731,6 +2735,39 @@ fn draw_left_rail(s: AppState, mut v: ui.View<Msg>) {
             draw_h_rule(mut v, "cs_hr")
             draw_hairline_switch(mut v, "ae_sw", "Auto-Import", s.auto_export, Msg.ToggleAutoExport)
             draw_hairline_switch(mut v, "as_sw", "Auto-Spells", s.auto_export_spells, Msg.ToggleAutoExportSpells)
+        }
+
+        let ver_btn_st = v.style(ui.Style {
+            bg: .Some(col_elev()),
+            hover_bg: .Some(col_hover()),
+            corners: ui.CornerShape.Squircle,
+            radius: 5.0,
+            pad: ui.Insets.xy(8.0, 3.0),
+        })
+        v.col("ver_footer", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+            v.row("ver_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("ver_lbl", "v$APP_VERSION", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
+                v.col("ver_sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                if s.update_restart_ready {
+                    v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.RestartApp)
+                        v.text("t", "RESTART", st_cap_text(mut v, font_ui_semi(10.0), col_ok()))
+                    }
+                } else if s.update_available is .Some(m) {
+                    v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.ApplyUpdate)
+                        v.text("t", "UPDATE ${m.version}", st_cap_text(mut v, font_ui_semi(10.0), col_gold_hi()))
+                    }
+                } else {
+                    v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.on_click(Msg.CheckUpdate)
+                        v.text("t", if s.needs_update_check { "CHECKING..." } else { "CHECK UPDATE" }, st_cap_text(mut v, font_ui_semi(10.0), col_ink_soft()))
+                    }
+                }
+            }
+            if !s.update_status.is_empty() {
+                v.text("ver_msg", s.update_status, st_cap_text(mut v, font_ui(10.5), if s.update_restart_ready { col_ok() } else { col_ink_muted() }))
+            }
         }
     }
 }
