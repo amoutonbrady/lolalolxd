@@ -8,6 +8,7 @@ namespace lolalolxd
 pub const APP_VERSION: str = "0.5.1"
 pub const APP_NAME: str = "lolalolxd"
 pub const APP_ID: str = "lolalolxd"
+pub const DEFAULT_UPDATE_FEED_URL: str = "https://api.github.com/repos/amoutonbrady/lolalolxd/releases/latest"
 
 @derive(Copy, Eq, Show)
 pub struct SemVer {
@@ -203,7 +204,7 @@ pub fn resolve_update_feed_url(cli_override: Option<str>) -> Option<str> needs {
     if !t.is_empty() {
         .Some(t)
     } else {
-        .None
+        .Some(DEFAULT_UPDATE_FEED_URL)
     }
 }
 

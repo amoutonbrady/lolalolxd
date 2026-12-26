@@ -114,8 +114,7 @@ test "update config persistence and check_for_update with MockTransport" {
     ]
     let env_map = std.sys.EnvMap.from([("LOCALAPPDATA", "/appdata")])?
     provide { std.sys.Env.Fixed(move env_map), std.sys.MemFs(), MockTransport(routes) } {
-        let none_out = check_for_update(.None)
-        assert none_out is UpdateCheckOutcome.NotConfigured
+        assert resolve_update_feed_url(.None) == .Some(DEFAULT_UPDATE_FEED_URL)
 
         save_update_config(UpdateConfig {
             feed_url: "https://example.com/manifest.json",

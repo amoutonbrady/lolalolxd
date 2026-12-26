@@ -206,13 +206,16 @@ Copy-Item -Path $cliExe -Destination $guiExe -Force
 [PePackager]::PatchSubsystem($guiExe, [uint16]2)
 [PePackager]::FixCheckSum($guiExe)
 
-# 5. Generate SHA256SUMS.txt and template manifest.json
+# 5. Generate SHA256SUMS.txt and manifest.json using version from package.blood
+$pkgText = Get-Content -Path (Join-Path $repoRoot "package.blood") -Raw
+$versionMatch = [regex]::Match($pkgText, 'version:\s*"([^"]+)"')
+$appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { "0.0.0" }
 $cliHash = (Get-FileHash -Path $cliExe -Algorithm SHA256).Hash.ToLower()
 $guiHash = (Get-FileHash -Path $guiExe -Algorithm SHA256).Hash.ToLower()
 $sumsText = "$guiHash  lolalolxd.exe`n$cliHash  lolalolxd-cli.exe`n"
 [System.IO.File]::WriteAllText((Join-Path $distDir "SHA256SUMS.txt"), $sumsText, [System.Text.Encoding]::ASCII)
 
-$manifestJson = "{`n  `"version`": `"0.4.1`",`n  `"url`": `"https://example.com/releases/lolalolxd.exe`",`n  `"sha256`": `"$guiHash`",`n  `"notes`": `"lolalolxd v0.4.1 - Fixed font truncation, all 10 live portraits, full-screen responsive Live Match cockpit`"`n}`n"
+$manifestJson = "{`n  `"version`": `"$appVersion`",`n  `"url`": `"https://github.com/amoutonbrady/lolalolxd/releases/download/v$appVersion/lolalolxd.exe`",`n  `"sha256`": `"$guiHash`",`n  `"notes`": `"lolalolxd v$appVersion`"`n}`n"
 [System.IO.File]::WriteAllText((Join-Path $distDir "manifest.json"), $manifestJson, [System.Text.Encoding]::ASCII)
 
 Write-Output "[build] Done:"

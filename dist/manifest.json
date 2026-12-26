@@ -1,6 +1,6 @@
 {
-  "version": "0.4.1",
-  "url": "https://example.com/releases/lolalolxd.exe",
-  "sha256": "f1686c31dc8f383a90ce1391f6906f1b7cc94d0f8c2b2f283e70b675b72ff260",
-  "notes": "lolalolxd v0.4.1 - Fixed font truncation, all 10 live portraits, full-screen responsive Live Match cockpit"
+  "version": "0.5.1",
+  "url": "https://github.com/amoutonbrady/lolalolxd/releases/download/v0.5.1/lolalolxd.exe",
+  "sha256": "273c63d6a8bccef3a85b569ad67edbbbbbd0d9618894618fd3ca725eb16b2071",
+  "notes": "lolalolxd v0.5.1"
 }
