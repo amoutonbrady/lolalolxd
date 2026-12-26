@@ -40,7 +40,15 @@ Built natively with Blood first-party packages (`ui`, `ui.app`, `image`, `math`)
 - **Safe LCU & Live Client Data Integration**: Read-only League Client (`127.0.0.1`) discovery, editable `"Blood:"` rune page export, and public objective timers via Live Client Data (`127.0.0.1:2999`).
 - **Global Install & Auto-Update**: Single-script Windows install with User `PATH`, Start Menu/Desktop shortcuts, Apps & Features registration, and scheduled HTTPS updates.
 
-## Build, Test & Install
+## Install (Windows)
+
+Run this one-liner in PowerShell to download the latest release, install to `%LOCALAPPDATA%\Programs\lolalolxd`, add shortcuts & User `PATH`, and enable automatic updates:
+
+```powershell
+irm https://raw.githubusercontent.com/amoutonbrady/lolalolxd/main/scripts/web-install.ps1 | iex
+```
+
+## Build from Source
 
 ```powershell
 # Typecheck & test
