@@ -1,16 +1,42 @@
-# lolalolxd
+<p align="center">
+  <img src="assets/hero-banner.png" alt="lolalolxd — Pure Blood League of Legends Companion" width="100%" />
+</p>
 
-A **100% pure Blood** native Windows desktop companion and toggleable live HUD overlay for **League of Legends**, built exclusively with Blood first-party packages (`ui`, `ui.app`, `image`, `math`).
+<h1 align="center">lolalolxd</h1>
 
-Zero HTML/JS/CSS, zero WebView2/Electron/Node.js, and fully compliant with Riot Games' Third-Party Developer Policies.
+<p align="center">
+  <strong>A 100% pure Blood native Windows companion &amp; live HUD overlay for League of Legends.</strong><br/>
+  Zero HTML/JS/CSS. Zero Electron or WebView2. Zero DirectX hooks.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/built%20with-Blood-8B1E2D?style=flat-square" alt="Built with Blood" />
+  <img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square" alt="Windows" />
+  <img src="https://img.shields.io/badge/binary-4.37%20MB-C9A45C?style=flat-square" alt="Binary size 4.37 MB" />
+  <img src="https://img.shields.io/badge/release%20build-1.73%20s-22D3EE?style=flat-square" alt="Release compile time 1.73 s" />
+  <img src="https://img.shields.io/badge/Riot%20ToS-compliant-10B981?style=flat-square" alt="Riot ToS compliant" />
+</p>
+
+---
+
+## Performance
+
+Built natively with Blood first-party packages (`ui`, `ui.app`, `image`, `math`) and zero browser runtime:
+
+| Metric | Value | Notes |
+|---|---|---|
+| **Binary size** | **4.37 MB** (`4,584,960 bytes`) | Single self-contained native Windows `.exe` (embedded icon + `VERSIONINFO`) |
+| **Compile time** | **1.73 s** | `blood build --release` incremental release build on Windows |
+| **Peak RAM** | *TBD (not yet benchmarked in-game)* | Native D3D12 UI with zero Chromium/Electron/Node.js overhead |
+| **UI frame budget** | **60+ FPS** | All HTTP, OP.GG, Data Dragon, LCU polling, and image decoding run on background OS threads |
 
 ## Features
 
-- **Pure Blood Real-Time 3D & Motion**: Rotating 3D octahedron relic with gyroscopic rings, a 3D matchup duel arena inside the Win Rate arc gauge, animated Bezier rune conduits, and spring-physics transitions.
-- **Live Artwork & Assets**: Pure-Blood JPEG/PNG decoding for Riot Champion splash art, portraits, items, spells, runes, and bundled OFL typography (`Inter`, `Barlow Condensed`, `JetBrains Mono`).
-- **Non-Blocking Dual-Worker Architecture**: Background OS threads handle HTTP, OP.GG, Data Dragon, and LCU polling plus image decoding so the UI stays at 60+ FPS.
-- **Multi-Window Desktop + Translucent Overlay HUD**: Separate click-through DirectComposition overlay (`WinId.Hud`) with configurable opacity, anchor position, live KP%, recall readiness, CS/level diff, and objective alerts — zero DirectX hooks.
+- **Pure Blood Real-Time 3D & Motion**: Rotating 3D octahedron relic with counter-rotating gyroscopic rings, a 3D matchup duel arena inside the Win Rate arc gauge, animated Bezier rune conduits, and spring-physics transitions.
+- **Translucent Overlay HUD (`WinId.Hud`)**: Separate click-through DirectComposition window with configurable opacity, anchor position, live KP%, recall readiness, CS/level diff, and objective alerts — zero DirectX hooks.
+- **Live Artwork & Typography**: Pure-Blood JPEG/PNG decoding for Riot Champion splash art, portraits, items, spells, runes, and bundled OFL fonts (`Inter`, `Barlow Condensed`, `JetBrains Mono`).
 - **Instant `Ctrl+K` Command Palette**: Fuzzy champion search in a native overlay modal.
+- **Non-Blocking Dual-Worker Architecture**: Background OS threads handle Data Dragon, OP.GG, and LCU polling plus image decoding so tab switches and 3D motion never stutter.
 - **Safe LCU & Live Client Data Integration**: Read-only League Client (`127.0.0.1`) discovery, editable `"Blood:"` rune page export, and public objective timers via Live Client Data (`127.0.0.1:2999`).
 - **Global Install & Auto-Update**: Single-script Windows install with User `PATH`, Start Menu/Desktop shortcuts, Apps & Features registration, and scheduled HTTPS updates.
 
