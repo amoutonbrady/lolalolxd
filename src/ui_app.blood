@@ -107,6 +107,7 @@ pub enum Msg {
     Refresh,
     ToggleAutoExport,
     ToggleAutoExportSpells,
+    ToggleAutoExportItems,
     ToggleHud,
     ToggleHudClickThrough,
     ToggleHudAvoidGameUi,
@@ -129,6 +130,7 @@ pub enum Msg {
     ExportRunes,
     ExportExoticRunes,
     ExportSpells,
+    ExportItemSet,
     SelectTab(ActiveTab),
     SelectBuildMode(BuildMode),
     SelectExoticIdx(u64),
@@ -190,6 +192,7 @@ pub struct AppState {
     pub ai_rec: Option<AiBuildRecommendation> = .None,
     pub auto_export: bool = false,
     pub auto_export_spells: bool = false,
+    pub auto_export_items: bool = false,
     pub show_hud: bool = true,
     pub hud_click_through: bool = true,
     pub hud_avoid_game_ui: bool = true,
@@ -212,6 +215,9 @@ pub struct AppState {
     pub spell_deduper: ExportDeduper = ExportDeduper {},
     pub spell_export_status: str = "",
     pub spell_export_status_ok: bool = true,
+    pub item_set_deduper: ExportDeduper = ExportDeduper {},
+    pub item_export_status: str = "",
+    pub item_export_status_ok: bool = true,
     pub surge_pulse: u64 = 0,
     pub status_message: str = "Initializing live data sources...",
     pub loading: bool = false,
@@ -658,13 +664,25 @@ pub fn app_update_pure(mut s: AppState, move msg: Msg) {
         },
         Msg.ToggleAutoExport => {
             s.auto_export = !s.auto_export
-            s.export_status = if s.auto_export { "Auto-Import armed for Champ Select." } else { "Auto-Import disarmed." }
+            s.export_status = if s.auto_export { "Auto-Import on for Champ Select." } else { "Auto-Import off." }
             s.export_status_ok = true
         },
         Msg.ToggleAutoExportSpells => {
             s.auto_export_spells = !s.auto_export_spells
-            s.spell_export_status = if s.auto_export_spells { "Auto-Spells armed for Champ Select." } else { "Auto-Spells disarmed." }
+            s.spell_export_status = if s.auto_export_spells { "Auto-Spells on for Champ Select." } else { "Auto-Spells off." }
             s.spell_export_status_ok = true
+        },
+        Msg.ToggleAutoExportItems => {
+            s.auto_export_items = !s.auto_export_items
+            s.item_export_status = if s.auto_export_items { "Auto-Items on for Champ Select." } else { "Auto-Items off." }
+            s.item_export_status_ok = true
+            if s.auto_export_items {
+                if s.champ_select is .Some(cs) && cs.active && cs.my_champion_id > 0 {
+                    if s.overview is .Some(ov) && ov.stats.champion_id == cs.my_champion_id && ov.stats.role == cs.my_role {
+                        queue_item_set_export(mut s, false)
+                    }
+                }
+            }
         },
         Msg.ToggleHud => { s.show_hud = !s.show_hud },
         Msg.ToggleHudClickThrough => { s.hud_click_through = !s.hud_click_through },
@@ -775,6 +793,9 @@ pub fn app_update_pure(mut s: AppState, move msg: Msg) {
         },
         Msg.ExportSpells => {
             queue_spell_export(mut s, true)
+        },
+        Msg.ExportItemSet => {
+            queue_item_set_export(mut s, true)
         },
         Msg.SelectTab(tab) => {
             s.active_tab = tab
@@ -2006,6 +2027,30 @@ fn queue_spell_export(mut s: AppState, force: bool) {
     })
 }
 
+fn queue_item_set_export(mut s: AppState, force: bool) {
+    let .Some(ov) = s.overview else {
+        s.item_export_status = "No item build available to export."
+        s.item_export_status_ok = false
+        return
+    }
+    let plan = assemble_full_build(ov, s.catalog)
+    let key = make_item_set_export_key(s.selected_champ_id, s.role, s.tier, plan)
+    if !force && !should_export(s.item_set_deduper, key) { return }
+    let title = "Blood: ${champ_name(s.catalog, s.selected_champ_id)} ${s.role.display_name()}"
+    s.item_export_status = "Exporting item set..."
+    s.item_export_status_ok = true
+    s.pending_api_reqs += 1
+    s.api_outbox.push(ApiReq.ExportItemSet {
+        creds_hint: s.lcu_creds.clone(),
+        title: title,
+        champ_id: s.selected_champ_id,
+        plan: plan,
+        export_key: key,
+        force: force,
+        last_exported_key: s.item_set_deduper.last_key.clone(),
+    })
+}
+
 pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
     match move ev {
         WorkerEvent.CatalogReady { patch, catalog } => {
@@ -2031,6 +2076,11 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.loading = false
             if s.catalog_loaded {
                 s.status_message = "Loaded ${champ_name(s.catalog, s.selected_champ_id)} vs ${champ_name(s.catalog, s.selected_enemy_id)}"
+            }
+            if s.auto_export_items {
+                if s.champ_select is .Some(cs) && cs.active && cs.my_champion_id == s.selected_champ_id {
+                    queue_item_set_export(mut s, false)
+                }
             }
             enqueue_visible_image_requests(mut s)
         },
@@ -2084,6 +2134,11 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
                 }
                 if cs_changed && s.auto_export { queue_rune_export(mut s, false) }
                 if cs_changed && s.auto_export_spells { queue_spell_export(mut s, false) }
+                if cs_changed && s.auto_export_items {
+                    if s.overview is .Some(ov) && ov.stats.champion_id == cs.my_champion_id && ov.stats.role == cs.my_role {
+                        queue_item_set_export(mut s, false)
+                    }
+                }
                 s.champ_select = .Some(cs)
             } else {
                 s.champ_select = .None
@@ -2176,6 +2231,14 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.spell_export_status_ok = ok
             if ok && !export_key.is_empty() {
                 mark_exported(mut s.spell_deduper, export_key)
+            }
+        },
+        WorkerEvent.ItemSetExportDone { ok, message, export_key } => {
+            if s.pending_api_reqs > 0 { s.pending_api_reqs -= 1 }
+            s.item_export_status = message
+            s.item_export_status_ok = ok
+            if ok && !export_key.is_empty() {
+                mark_exported(mut s.item_set_deduper, export_key)
             }
         },
         WorkerEvent.UpdateChecked { outcome_status, available } => {
@@ -2372,11 +2435,36 @@ pub fn hud_window_size_for(s: AppState, is_preview: bool) -> (f32, f32) {
     let lp = hud_active_level_up(s, is_preview)
     let show_lvl = lp.has_unspent && !lp.recommended_key.is_empty()
     let has_items = s.hud_show_items && !hud_build_item_ids_remaining(s).is_empty()
+    let has_data = s.live_game.is_some() || is_preview
+    let has_objs = s.hud_show_objectives && (is_preview || (s.live_game is .Some(lg) && !lg.objectives.is_empty()))
+    let recall_ready = match s.live_game {
+        .Some(lg) => lg.current_gold.to_u64() >= 1300,
+        .None => is_preview,
+    }
 
-    let h: f32 = 48.0
-    if has_items { h += 38.0 }
-    if show_lvl { h += 38.0 }
-    (488.0, h)
+    let w: f32 = if s.hud_show_pace && has_objs {
+        356.0
+    } else if s.hud_show_pace {
+        244.0
+    } else if has_objs {
+        172.0
+    } else {
+        142.0
+    }
+    if has_data && recall_ready {
+        w += 46.0
+    }
+    if has_items && w < 216.0 {
+        w = 216.0
+    }
+    if show_lvl && w < 204.0 {
+        w = 204.0
+    }
+
+    let h: f32 = 34.0
+    if has_items { h += 30.0 }
+    if show_lvl { h += 30.0 }
+    (w, h)
 }
 
 fn hud_window_size(s: AppState) -> (f32, f32) {
@@ -2435,9 +2523,10 @@ pub fn app_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         s.matchup_overlay_open
     }
     if want_matchup {
-        let mr = resolve_matchup_overlay_rect(
+        let mr = resolve_matchup_overlay_rect_for(
             s.screen_bounds.width.to_f32(),
             s.screen_bounds.height.to_f32(),
+            s.matchup.is_some(),
         )
         sh.window_with(
             WinId.MatchupOverlay,
@@ -2481,11 +2570,10 @@ fn draw_small_action_pill(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Colo
     let st = v.style(ui.Style {
         bg: .Some(bg),
         hover_bg: .Some(col_hover()),
-        corners: ui.CornerShape.Squircle,
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(11.0, 5.0),
     })
-    let txt_st = st_cap_text(mut v, font_ui_bold(11.0), fg)
+    let txt_st = st_cap_text(mut v, font_pill_center(11.0), fg)
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.text("l", label, txt_st)
@@ -2496,25 +2584,26 @@ fn draw_source_footer(mut v: ui.View<Msg>, key: str, text: str) {
     let st = v.style(ui.Style {
         bg: .Some(col_surface()),
         corners: ui.CornerShape.Squircle,
-        radius: 8.0,
+        radius: 10.0,
         pad: ui.Insets.xy(14.0, 9.0),
     })
     v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         draw_dot(mut v, "sd", col_gold(), 6.0)
-        v.text("st", text, st_cap_text(mut v, font_ui(11.5), col_ink_muted()))
+        v.text("st", text, st_cap_text(mut v, font_ui_obl(12.0), col_ink_muted()))
     }
 }
 
 fn draw_full_build_card(s: AppState, fb: FullBuildPlan, mut v: ui.View<Msg>) {
     let card_st = draw_card_style(mut v, 16.0, 14.0)
-    let lbl_st = st_cap_text(mut v, font_label(10.5), col_ink_muted())
+    let lbl_st = st_cap_text(mut v, font_label(11.0), col_ink_muted())
     v.col("full_build_card", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-        v.row("fb_h", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.row("fb_h", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("t", "FULL 6-ITEM BUILD", st_cap_text(mut v, font_label(11.0), col_ink_muted()))
             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
             if fb.total_gold > 0 {
                 draw_sharp_tag(mut v, "gd", format_gold(fb.total_gold), col_gold_hi(), col_gold().with_alpha(0.16), ui.Color.clear())
             }
+            draw_small_action_pill(mut v, "fb_exp", "EXPORT", col_gold_hi(), col_gold().with_alpha(0.14), Msg.ExportItemSet)
         }
         // Starters + Boots row
         v.row("sb_r", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Start }) { mut v =>
@@ -2534,7 +2623,7 @@ fn draw_full_build_card(s: AppState, fb: FullBuildPlan, mut v: ui.View<Msg>) {
                     v.text("l", "BOOTS", lbl_st)
                     v.row("br", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                         draw_portrait_frame(mut v, "bi", tex_opt(s.main_textures, "item:${fb.boots_id}"), "B", 28.0, ui.Color.clear(), 5.0)
-                        v.text("bn", item_name(s.catalog, fb.boots_id), st_cap_text(mut v, font_ui_med(11.5), col_ink()))
+                        v.text("bn", item_name(s.catalog, fb.boots_id), st_cap_text(mut v, font_ui_med(12.0), col_ink()))
                     }
                 }
             }
@@ -2547,7 +2636,7 @@ fn draw_full_build_card(s: AppState, fb: FullBuildPlan, mut v: ui.View<Msg>) {
                 draw_item_chain(mut v, "cc", s.main_textures, fb.core_ids.view_of(), 36.0)
                 let names: Vec<str> = []
                 for iid in fb.core_ids { names.push(item_name(s.catalog, iid)) }
-                v.text("cn", std.text.join(names, " › "), v.style(ui.Style { font: font_ui(11.5), color: .Some(col_ink_soft()) }))
+                v.text("cn", std.text.join(names, " › "), v.style(ui.Style { font: font_ui(12.0), color: .Some(col_ink_soft()) }))
             }
         }
         // Late 4-6
@@ -2557,11 +2646,17 @@ fn draw_full_build_card(s: AppState, fb: FullBuildPlan, mut v: ui.View<Msg>) {
                 draw_item_chain(mut v, "lc", s.main_textures, fb.late_ids.view_of(), 36.0)
                 let lnames: Vec<str> = []
                 for iid in fb.late_ids { lnames.push(item_name(s.catalog, iid)) }
-                v.text("ln", std.text.join(lnames, " › "), v.style(ui.Style { font: font_ui(11.5), color: .Some(col_ink_soft()) }))
+                v.text("ln", std.text.join(lnames, " › "), v.style(ui.Style { font: font_ui(12.0), color: .Some(col_ink_soft()) }))
+            }
+        }
+        if !s.item_export_status.is_empty() {
+            v.row("fb_st_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_dot(mut v, "fb_d", if s.item_export_status_ok { col_ok() } else { col_warn() }, 6.0)
+                v.text("fb_st", s.item_export_status, st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
             }
         }
         if !fb.source_label.is_empty() {
-            v.text("src", "Source · ${fb.source_label}", st_cap_text(mut v, font_ui(10.5), col_ink_muted()))
+            v.text("src", "Source · ${fb.source_label}", st_cap_text(mut v, font_ui_obl(11.0), col_ink_muted()))
         }
     }
 }
@@ -2573,35 +2668,31 @@ fn draw_top_command_bar(s: AppState, mut v: ui.View<Msg>) {
         bg: .Some(col_chrome()),
         pad: ui.Insets.xy(18.0, 0.0),
     })
-    let word_st = st_cap_text(mut v, font_display(21.0), col_ink())
+    let word_st = st_cap_text(mut v, font_display_obl(22.0), col_ink())
     let cmd_st = v.style(ui.Style {
         bg: .Some(col_elev()),
         hover_bg: .Some(col_hover()),
-        corners: ui.CornerShape.Squircle,
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 0.0),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(14.0, 0.0),
     })
     let btn_st = v.style(ui.Style {
         bg: .Some(col_elev()),
         hover_bg: .Some(col_hover()),
-        corners: ui.CornerShape.Squircle,
-        radius: 7.0,
-        pad: ui.Insets.xy(12.0, 0.0),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets.xy(13.0, 0.0),
     })
-    let btn_txt = st_cap_text(mut v, font_ui_semi(11.5), col_ink_soft())
+    let btn_txt = st_cap_text(mut v, font_pill(11.0), col_ink_soft())
 
     let hud_active_now = s.show_hud && s.live_game.is_some()
     let hud_label = if hud_active_now {
         "HUD LIVE"
     } else if s.show_hud {
-        "HUD ARMED"
+        "HUD ON"
     } else {
         "HUD OFF"
     }
-    let hud_dot_col = if hud_active_now {
+    let hud_dot_col = if s.show_hud {
         col_ok()
-    } else if s.show_hud {
-        col_gold_hi()
     } else {
         col_ink_muted().with_alpha(0.55)
     }
@@ -2609,14 +2700,14 @@ fn draw_top_command_bar(s: AppState, mut v: ui.View<Msg>) {
     v.col("top_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
         v.row("top_bar", ui.Box { style: bar_st, w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center }) { mut v =>
             v.row("brand", ui.Box { w: .Fixed { pt: 206.0 }, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                draw_portrait_frame(mut v, "crest", tex_opt(s.main_textures, "local:crest"), "L", 28.0, ui.Color.clear(), 6.0)
-                let word_lol_st = st_cap_text(mut v, font_display(21.0), col_gold_hi())
+                draw_portrait_frame(mut v, "crest", tex_opt(s.main_textures, "local:crest"), "L", 28.0, ui.Color.clear(), 8.0)
+                let word_lol_st = st_cap_text(mut v, font_display_black(22.0), col_gold_hi())
                 v.row("word", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
                     v.text("w_lol", "lol", word_lol_st)
                     v.text("w_rest", "alolxd", word_st)
                 }
                 if !s.patch.is_empty() {
-                    draw_sharp_tag(mut v, "pt", s.patch, col_ink_muted(), col_elev(), ui.Color.clear())
+                    draw_kbd_chip(mut v, "pt", s.patch, col_ink_muted(), col_elev(), ui.Color.clear())
                 }
             }
 
@@ -2636,16 +2727,15 @@ fn draw_top_command_bar(s: AppState, mut v: ui.View<Msg>) {
                 draw_icon_chevron_down(mut v, "chv", col_ink_muted())
             }
             let hud_st = v.style(ui.Style {
-                bg: .Some(if hud_active_now { col_ok().with_alpha(0.16) } else if s.show_hud { col_gold().with_alpha(0.16) } else { col_elev() }),
+                bg: .Some(if s.show_hud { col_ok().with_alpha(0.16) } else { col_elev() }),
                 hover_bg: .Some(col_hover()),
-                corners: ui.CornerShape.Squircle,
-                radius: 7.0,
-                pad: ui.Insets.xy(12.0, 0.0),
+                corners: ui.CornerShape.Capsule,
+                pad: ui.Insets.xy(13.0, 0.0),
             })
             v.row("hud_btn", ui.Box { style: hud_st, w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(Msg.ToggleHud)
                 draw_dot(mut v, "hd", hud_dot_col, 7.0)
-                v.text("hl", hud_label, st_cap_text(mut v, font_ui_semi(11.5), if hud_active_now { col_ok() } else if s.show_hud { col_gold_hi() } else { col_ink_soft() }))
+                v.text("hl", hud_label, st_cap_text(mut v, font_pill(11.0), if s.show_hud { col_ok() } else { col_ink_soft() }))
             }
             v.row("sync_btn", ui.Box { style: btn_st, w: .Hug, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(Msg.Refresh)
@@ -2729,44 +2819,46 @@ fn draw_left_rail(s: AppState, mut v: ui.View<Msg>) {
         v.col("client_card", ui.Box { style: cs_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
             v.row("cs_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 draw_dot(mut v, "d", lcu_col, 8.0)
-                v.text("n", lcu_nm, st_cap_text(mut v, font_ui_semi(12.5), col_ink()))
+                v.text("n", lcu_nm, st_cap_text(mut v, font_ui_semi(13.0), col_ink()))
             }
-            v.text("p", phase_txt, st_cap_text(mut v, font_ui(11.5), col_ink_muted()))
+            v.text("p", phase_txt, st_cap_text(mut v, font_ui(12.0), col_ink_muted()))
             draw_h_rule(mut v, "cs_hr")
             draw_hairline_switch(mut v, "ae_sw", "Auto-Import", s.auto_export, Msg.ToggleAutoExport)
             draw_hairline_switch(mut v, "as_sw", "Auto-Spells", s.auto_export_spells, Msg.ToggleAutoExportSpells)
+            draw_hairline_switch(mut v, "ai_sw", "Auto-Items", s.auto_export_items, Msg.ToggleAutoExportItems)
         }
 
         let ver_btn_st = v.style(ui.Style {
             bg: .Some(col_elev()),
             hover_bg: .Some(col_hover()),
-            corners: ui.CornerShape.Squircle,
-            radius: 5.0,
-            pad: ui.Insets.xy(8.0, 3.0),
+            corners: ui.CornerShape.Capsule,
+            pad: ui.Insets.xy(10.0, 4.0),
         })
         v.col("ver_footer", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
             v.row("ver_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.text("ver_lbl", "v$APP_VERSION", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
+                v.row("ver_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("ver_lbl", "v$APP_VERSION", st_cap_text(mut v, font_kbd(10.0), col_ink_muted()))
+                }
                 v.col("ver_sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                 if s.update_restart_ready {
                     v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                         v.on_click(Msg.RestartApp)
-                        v.text("t", "RESTART", st_cap_text(mut v, font_ui_semi(10.0), col_ok()))
+                        v.text("t", "RESTART", st_cap_text(mut v, font_pill(10.0), col_ok()))
                     }
                 } else if s.update_available is .Some(m) {
                     v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                         v.on_click(Msg.ApplyUpdate)
-                        v.text("t", "UPDATE ${m.version}", st_cap_text(mut v, font_ui_semi(10.0), col_gold_hi()))
+                        v.text("t", "UPDATE ${m.version}", st_cap_text(mut v, font_pill(10.0), col_gold_hi()))
                     }
                 } else {
                     v.row("ver_act", ui.Box { style: ver_btn_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                         v.on_click(Msg.CheckUpdate)
-                        v.text("t", if s.needs_update_check { "CHECKING..." } else { "CHECK UPDATE" }, st_cap_text(mut v, font_ui_semi(10.0), col_ink_soft()))
+                        v.text("t", if s.needs_update_check { "CHECKING..." } else { "UPDATE" }, st_cap_text(mut v, font_pill(10.0), col_ink_soft()))
                     }
                 }
             }
             if !s.update_status.is_empty() {
-                v.text("ver_msg", s.update_status, st_cap_text(mut v, font_ui(10.5), if s.update_restart_ready { col_ok() } else { col_ink_muted() }))
+                v.text("ver_msg", s.update_status, st_cap_text(mut v, font_ui(11.0), if s.update_restart_ready { col_ok() } else { col_ink_muted() }))
             }
         }
     }
@@ -2804,28 +2896,28 @@ fn draw_hero_banner(s: AppState, mut v: ui.View<Msg>) {
                         }
                         v.text("tr", "· ${std.text.upper(s.tier.display_name())}", st_cap_text(mut v, font_label(11.0), col_ink_muted()))
                     }
-                    v.text("nm", std.text.upper(c_name), st_cap_text(mut v, font_display(42.0), col_ink()))
-                    v.text("sub", if c_title.is_empty() { s.status_message } else { c_title }, st_cap_text(mut v, font_ui(13.0), col_ink_soft()))
+                    v.text("nm", std.text.upper(c_name), st_cap_text(mut v, font_display_black(44.0), col_ink()))
+                    v.text("sub", if c_title.is_empty() { s.status_message } else { c_title }, st_cap_text(mut v, font_ui_obl(14.0), col_ink_soft()))
 
                     if s.overview is .Some(ov) {
                         v.rect("kpi_sp", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 6.0 } })
-                        v.row("kpis", ui.Box { w: .Hug, h: .Hug, gap: 24.0, align: .Center }) { mut v =>
-                            let lbl_st = st_cap_text(mut v, font_label(11.0), col_ink_muted())
+                        v.row("kpis", ui.Box { w: .Hug, h: .Hug, gap: 26.0, align: .Center }) { mut v =>
+                            let lbl_st = st_cap_text(mut v, font_label(10.0), col_ink_muted())
                             v.col("k_wr", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                                 v.text("l", "WIN RATE", lbl_st)
-                                v.text("v", format_pct(ov.stats.win_rate), st_cap_text(mut v, font_num(15.5), wr_color(ov.stats.win_rate)))
+                                v.text("v", format_pct(ov.stats.win_rate), st_cap_text(mut v, font_num_bold(17.0), wr_color(ov.stats.win_rate)))
                             }
                             v.col("k_pr", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                                 v.text("l", "PICK RATE", lbl_st)
-                                v.text("v", format_pct(ov.stats.pick_rate), st_cap_text(mut v, font_num(15.5), col_ink()))
+                                v.text("v", format_pct(ov.stats.pick_rate), st_cap_text(mut v, font_num_bold(17.0), col_ink()))
                             }
                             v.col("k_br", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                                 v.text("l", "BAN RATE", lbl_st)
-                                v.text("v", format_pct(ov.stats.ban_rate), st_cap_text(mut v, font_num(15.5), col_ink_soft()))
+                                v.text("v", format_pct(ov.stats.ban_rate), st_cap_text(mut v, font_num_bold(17.0), col_ink_soft()))
                             }
                             v.col("k_gm", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
                                 v.text("l", "MATCHES", lbl_st)
-                                v.text("v", format_k(ov.stats.play), st_cap_text(mut v, font_num(15.5), col_ink_soft()))
+                                v.text("v", format_k(ov.stats.play), st_cap_text(mut v, font_num_bold(17.0), col_ink_soft()))
                             }
                         }
                     }
@@ -2860,9 +2952,12 @@ fn draw_hero_banner(s: AppState, mut v: ui.View<Msg>) {
                         draw_icon_swap(mut v, "sw_ic", col_gold_hi())
                     }
                     v.col("em", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .End }) { mut v =>
-                        v.text("en", "VS ${std.text.upper(e_name)}", st_cap_text(mut v, font_display(17.5), col_ink()))
+                        v.row("en_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("evs", "VS", st_cap_text(mut v, font_display_obl(17.0), col_gold_hi()))
+                            v.text("en", std.text.upper(e_name), st_cap_text(mut v, font_display(18.0), col_ink()))
+                        }
                         if s.matchup is .Some(m) {
-                            v.text("ev", "${format_pct(m.win_rate)} · ${m.verdict}", st_cap_text(mut v, font_ui_semi(11.5), wr_color(m.win_rate)))
+                            v.text("ev", "${format_pct(m.win_rate)} · ${m.verdict}", st_cap_text(mut v, font_ui_semi_obl(12.0), wr_color(m.win_rate)))
                         }
                     }
                     draw_portrait_frame(mut v, "ep", champ_tex(s, s.main_textures, s.selected_enemy_id), champ_initials(e_name), 38.0, col_bad().with_alpha(0.55), 7.0)
@@ -2894,11 +2989,11 @@ fn draw_illuminated_rune_forge(s: AppState, b: RuneBuild, mut v: ui.View<Msg>) {
     v.col("forge_sec", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         v.row("f_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.col("fh_l", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
-                v.text("t", "RUNE FORGE", st_cap_text(mut v, font_label(11.5), col_ink_muted()))
-                v.text("tr", "$p_tree_nm  /  $s_tree_nm", st_cap_text(mut v, font_display(18.0), col_gold_hi()))
+                v.text("t", "RUNE FORGE", st_cap_text(mut v, font_label(11.0), col_ink_muted()))
+                v.text("tr", "$p_tree_nm  /  $s_tree_nm", st_cap_text(mut v, font_display_semi(19.0), col_gold_hi()))
             }
             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-            draw_chamfer_gold_cta(mut v, "imp_btn", "IMPORT RUNES", "Ctrl+E", 198.0, Msg.ExportRunes)
+            draw_chamfer_gold_cta(mut v, "imp_btn", "IMPORT RUNES", "", 0.0, Msg.ExportRunes)
         }
         draw_h_rule(mut v, "f_rule")
 
@@ -3018,7 +3113,7 @@ fn draw_illuminated_rune_forge(s: AppState, b: RuneBuild, mut v: ui.View<Msg>) {
         draw_h_rule(mut v, "exp_rule")
         v.row("exp_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             draw_dot(mut v, "ed", if s.export_status_ok { col_ok() } else { col_warn() }, 7.0)
-            v.text("et", s.export_status, st_cap_text(mut v, font_ui(12.0), col_ink_muted()))
+            v.text("et", s.export_status, st_cap_text(mut v, font_ui_obl(12.0), col_ink_muted()))
         }
     }
 }
@@ -3028,7 +3123,7 @@ fn draw_skill_matrix_rows(order: [str], max_order: [str], meta_right: str, mut v
     let ability_keys: Vec<str> = ["Q", "W", "E", "R"]
     v.col("skills_card", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
         v.row("skh", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("t", "SKILL ORDER", st_cap_text(mut v, font_label(11.5), col_ink_muted()))
+            v.text("t", "SKILL ORDER", st_cap_text(mut v, font_label(12.0), col_ink_muted()))
             if !max_order.is_empty() {
                 v.row("mo", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     for i in 0..max_order.len() {
@@ -3037,14 +3132,14 @@ fn draw_skill_matrix_rows(order: [str], max_order: [str], meta_right: str, mut v
                         let kc = skill_key_color(k)
                         let pill_st = v.style(ui.Style { bg: .Some(kc.with_alpha(0.18)), corners: ui.CornerShape.Squircle, radius: 4.0 })
                         v.row("mp_${i}", ui.Box { style: pill_st, w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
-                            v.text("k", k, st_cap_text(mut v, font_ui_bold(11.5), kc))
+                            v.text("k", k, st_cap_text(mut v, font_ui_bold(12.0), kc))
                         }
                     }
                 }
             }
             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
             if !meta_right.is_empty() {
-                v.text("m", meta_right, st_cap_text(mut v, font_num(11.5), col_ok()))
+                v.text("m", meta_right, st_cap_text(mut v, font_num(12.0), col_ok()))
             }
         }
         let n = if order.len() < 15 { order.len() } else { 15 }
@@ -3056,13 +3151,13 @@ fn draw_skill_matrix_rows(order: [str], max_order: [str], meta_right: str, mut v
                     v.row("sr_${ak}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                         let lbl_st = v.style(ui.Style { bg: .Some(ac.with_alpha(0.16)), corners: ui.CornerShape.Squircle, radius: 5.0 })
                         v.row("rl", ui.Box { style: lbl_st, w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
-                            v.text("k", ak, st_cap_text(mut v, font_ui_bold(11.5), ac))
+                            v.text("k", ak, st_cap_text(mut v, font_ui_bold(12.0), ac))
                         }
                         for lv in 0..n {
                             let picked = std.text.upper(order[lv]) == ak
                             let cell_st = v.style(ui.Style { bg: .Some(if picked { ac } else { col_elev() }), corners: ui.CornerShape.Squircle, radius: 4.0 })
                             v.row("c_${lv}", ui.Box { style: cell_st, w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
-                                if picked { v.text("n", "${lv + 1}", st_cap_text(mut v, font_num_center(10.5), col_chrome())) }
+                                if picked { v.text("n", "${lv + 1}", st_cap_text(mut v, font_num_center(11.0), col_chrome())) }
                             }
                         }
                     }
@@ -3090,7 +3185,7 @@ fn draw_game_length_card(ov: ChampOverview, mut v: ui.View<Msg>) {
     let pts = ov.stats.game_lengths.view_of()
     v.col("gl_card", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
         v.row("gl_h", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-            v.text("t", "WIN RATE BY GAME LENGTH", st_cap_text(mut v, font_label(11.5), col_ink_muted()))
+            v.text("t", "WIN RATE BY GAME LENGTH", st_cap_text(mut v, font_label(12.0), col_ink_muted()))
             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
             v.text("ref", "50% baseline", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
         }
@@ -3100,8 +3195,8 @@ fn draw_game_length_card(ov: ChampOverview, mut v: ui.View<Msg>) {
                 let p = pts[i]
                 let lbl = if p.minute == 0 { "<25m" } else if p.minute >= 40 { "40m+" } else { "${p.minute}m" }
                 v.col("glp_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                    v.text("m", lbl, st_cap_text(mut v, font_label_center(10.5), col_ink_muted()))
-                    v.text("w", format_pct(p.win_rate), st_cap_text(mut v, font_num_center(11.5), wr_color(p.win_rate)))
+                    v.text("m", lbl, st_cap_text(mut v, font_label_center(11.0), col_ink_muted()))
+                    v.text("w", format_pct(p.win_rate), st_cap_text(mut v, font_num_center(12.0), wr_color(p.win_rate)))
                 }
             }
         }
@@ -3123,11 +3218,11 @@ fn draw_build_mode_switcher(s: AppState, mut v: ui.View<Msg>) {
         }
         v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
         if s.build_mode == BuildMode.Meta && !s.patch.is_empty() {
-            v.text("src_top", "OP.GG (${s.tier.display_name()}) · Patch ${s.patch} · Data Dragon", st_cap_text(mut v, font_ui(11.5), col_ink_muted()))
+            v.text("src_top", "OP.GG (${s.tier.display_name()}) · Patch ${s.patch} · Data Dragon", st_cap_text(mut v, font_ui_obl(12.0), col_ink_muted()))
         } else if s.build_mode == BuildMode.Exotic {
-            v.text("src_top", "Curated High-Elo OTP & OP.GG Off-Role Index", st_cap_text(mut v, font_ui(11.5), col_gold_hi()))
+            v.text("src_top", "Curated High-Elo OTP & OP.GG Off-Role Index", st_cap_text(mut v, font_ui_obl(12.0), col_gold_hi()))
         } else {
-            v.text("src_top", "Pluggable AI · ${ai_provider_label(s.ai_config.provider)} (${s.ai_config.model})", st_cap_text(mut v, font_ui(11.5), col_blue()))
+            v.text("src_top", "Pluggable AI · ${ai_provider_label(s.ai_config.provider)} (${s.ai_config.model})", st_cap_text(mut v, font_ui_obl(12.0), col_blue()))
         }
     }
 }
@@ -3143,12 +3238,12 @@ fn draw_exotic_build_detail(s: AppState, b: ExoticBuild, mut v: ui.View<Msg>) {
                         draw_sharp_tag(mut v, "rl", std.text.upper(b.role.display_name()), col_blue(), col_blue().with_alpha(0.16), ui.Color.clear())
                         draw_sharp_tag(mut v, "sr", b.source, col_ink_soft(), col_elev(), ui.Color.clear())
                     }
-                    v.text("nm", std.text.upper(b.title), st_cap_text(mut v, font_display(28.0), col_ink()))
+                    v.text("nm", std.text.upper(b.title), st_cap_text(mut v, font_display_black(29.0), col_ink()))
                 }
                 draw_chamfer_gold_cta(mut v, "ex_imp", "IMPORT RUNES", "", 176.0, Msg.ExportExoticRunes)
             }
             if !b.summary.is_empty() {
-                v.text("sm", b.summary, v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
+                v.text("sm", b.summary, v.style(ui.Style { font: font_ui_obl(13.0), color: .Some(col_ink_soft()) }))
             }
             draw_h_rule(mut v, "ex_hr")
             // Complete 6-item build row (1 boots + 3 core + up to 2 late = exact 6 inventory slots)
@@ -3175,7 +3270,7 @@ fn draw_exotic_build_detail(s: AppState, b: ExoticBuild, mut v: ui.View<Msg>) {
             v.text("ex_nm", std.text.join(names, " › "), v.style(ui.Style { font: font_ui(12.0), color: .Some(col_ink_soft()) }))
             // Runes row
             v.row("ex_runes", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.text("rl", "${style_name(s.catalog, b.runes.primary_style_id)} / ${style_name(s.catalog, b.runes.sub_style_id)}", st_cap_text(mut v, font_label(11.5), col_gold_hi()))
+                v.text("rl", "${style_name(s.catalog, b.runes.primary_style_id)} / ${style_name(s.catalog, b.runes.sub_style_id)}", st_cap_text(mut v, font_label(12.0), col_gold_hi()))
                 for i in 0..b.runes.selected_perk_ids.len() {
                     let pid = b.runes.selected_perk_ids[i]
                     let sz: f32 = if i == 0 { 34.0 } else if i < 6 { 26.0 } else { 20.0 }
@@ -3195,7 +3290,7 @@ fn draw_exotic_mode_body(s: AppState, mut v: ui.View<Msg>) {
         // Quick-jump bar for iconic exotic / OTP builds
         let q_st = draw_card_style(mut v, 14.0, 10.0)
         v.row("ex_quick", ui.Box { style: q_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("l", "FEATURED OTP:", st_cap_text(mut v, font_label(10.5), col_ink_muted()))
+            v.text("l", "FEATURED OTP:", st_cap_text(mut v, font_label(11.0), col_ink_muted()))
             draw_small_action_pill(mut v, "qa_al", "AP ALISTAR", col_gold_hi(), col_gold().with_alpha(0.14), Msg.JumpExoticChamp(12, Role.Mid))
             draw_small_action_pill(mut v, "qa_ez", "AP EZREAL", col_gold_hi(), col_gold().with_alpha(0.14), Msg.JumpExoticChamp(81, Role.Mid))
             draw_small_action_pill(mut v, "qa_ma", "AP MALPHITE", col_ink(), col_elev(), Msg.JumpExoticChamp(54, Role.Mid))
@@ -3229,8 +3324,8 @@ fn draw_exotic_mode_body(s: AppState, mut v: ui.View<Msg>) {
                         })
                         v.col("exb_${i}", ui.Box { style: rst, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                             v.on_click(Msg.SelectExoticIdx(i))
-                            v.text("t", b.title, st_cap_text(mut v, font_ui_semi(12.5), col_ink()))
-                            v.text("s", "${b.archetype} · ${b.source}", st_cap_text(mut v, font_ui(10.5), col_gold_hi()))
+                            v.text("t", b.title, st_cap_text(mut v, font_ui_semi(13.0), col_ink()))
+                            v.text("s", "${b.archetype} · ${b.source}", st_cap_text(mut v, font_ui_obl(11.0), col_gold_hi()))
                         }
                     }
                 }
@@ -3252,7 +3347,7 @@ fn draw_ai_coach_body(s: AppState, mut v: ui.View<Msg>) {
         radius: 7.0,
         pad: ui.Insets.xy(10.0, 7.0),
         color: .Some(col_ink()),
-        font: font_ui(12.5),
+        font: font_ui(13.0),
     })
     let seg_st = v.style(ui.Style {
         bg: .Some(col_elev()),
@@ -3310,19 +3405,19 @@ fn draw_ai_coach_body(s: AppState, mut v: ui.View<Msg>) {
                         if !rec.reasoning.is_empty() {
                             v.col("ai_rs", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                                 v.text("h", "AI TACTICAL REASONING · ${rec.provider_label}", lbl_st)
-                                v.text("tx", rec.reasoning, v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
+                                v.text("tx", rec.reasoning, v.style(ui.Style { font: font_ui_obl(13.0), color: .Some(col_ink_soft()) }))
                             }
                         }
                     } else {
                         v.col("ai_err", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                            v.text("h", "AI REQUEST FAILED", st_cap_text(mut v, font_label(11.5), col_bad()))
+                            v.text("h", "AI REQUEST FAILED", st_cap_text(mut v, font_label(12.0), col_bad()))
                             v.text("e", rec.error, v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
                         }
                     }
                 },
                 .None => {
                     v.col("ai_ph", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                        v.text("t", "Bring Your Own Model (Local or Cloud)", st_cap_text(mut v, font_display(22.0), col_ink()))
+                        v.text("t", "Bring Your Own Model (Local or Cloud)", st_cap_text(mut v, font_display_semi(24.0), col_ink()))
                         v.text("d", "Connect Ollama (100% local & free), OpenAI, Gemini, or any OpenAI-compatible endpoint. Blood automatically sends minimal live context (patch, champion, role, opponent, game mode, team comps) and parses a complete 6-item build + rune page you can import straight into the League Client.", v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
                     }
                 },
@@ -3349,7 +3444,7 @@ fn draw_build_draft_page(s: AppState, mut v: ui.View<Msg>) {
                         let pr_card = draw_card_style(mut v, 14.0, 14.0)
                         v.col("presets", ui.Box { style: pr_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.row("ph", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.text("t", "RUNE PRESETS", st_cap_text(mut v, font_label(11.5), col_ink_muted()))
+                                v.text("t", "RUNE PRESETS", st_cap_text(mut v, font_label(12.0), col_ink_muted()))
                                 v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                                 draw_small_action_pill(mut v, "mt", if s.prefer_highest_wr { "BEST WR" } else { "POPULAR" }, col_gold_hi(), col_gold().with_alpha(0.14), Msg.ToggleRuneMode)
                             }
@@ -3370,11 +3465,11 @@ fn draw_build_draft_page(s: AppState, mut v: ui.View<Msg>) {
                                         v.on_click(Msg.SelectRuneBuild(i))
                                         draw_rune_orb(mut v, "ko", tex_opt(s.main_textures, "rune:$ks_id"), "K", 30.0, true, if active { col_crimson_hi() } else { col_gold().with_alpha(0.65) })
                                         v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                            v.text("kn", rune_name(s.catalog, ks_id), st_cap_text(mut v, font_ui_semi(12.5), col_ink()))
-                                            v.text("sub", rune_preset_subtitle(s, b), st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
-                                            v.text("gm", "${format_k(b.play)} · PR ${format_pct(b.pick_rate)}", st_cap_text(mut v, font_num(10.5), col_ink_muted()))
+                                            v.text("kn", rune_name(s.catalog, ks_id), st_cap_text(mut v, font_ui_semi(13.0), col_ink()))
+                                            v.text("sub", rune_preset_subtitle(s, b), st_cap_text(mut v, font_ui_obl(11.0), col_ink_muted()))
+                                            v.text("gm", "${format_k(b.play)} · PR ${format_pct(b.pick_rate)}", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
                                         }
-                                        v.text("wr", format_pct(b.win_rate), st_cap_text(mut v, font_num(12.5), wr_color(b.win_rate)))
+                                        v.text("wr", format_pct(b.win_rate), st_cap_text(mut v, font_num(13.0), wr_color(b.win_rate)))
                                     }
                                 }
                             }
@@ -3383,7 +3478,7 @@ fn draw_build_draft_page(s: AppState, mut v: ui.View<Msg>) {
                         let cnt_card = draw_card_style(mut v, 14.0, 14.0)
                         v.col("cnts", ui.Box { style: cnt_card, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                             v.row("ch", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                v.text("t", if s.show_hard_counters { "HARD COUNTERS" } else { "BEST MATCHUPS" }, st_cap_text(mut v, font_label(11.5), if s.show_hard_counters { col_bad() } else { col_ok() }))
+                                v.text("t", if s.show_hard_counters { "HARD COUNTERS" } else { "BEST MATCHUPS" }, st_cap_text(mut v, font_label(12.0), if s.show_hard_counters { col_bad() } else { col_ok() }))
                                 v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                                 draw_small_action_pill(mut v, "ct", if s.show_hard_counters { "FAVORED" } else { "COUNTERS" }, col_gold_hi(), col_gold().with_alpha(0.14), Msg.ToggleCounterFilter)
                             }
@@ -3404,7 +3499,7 @@ fn draw_build_draft_page(s: AppState, mut v: ui.View<Msg>) {
                                     v.row("cnt_${i}", ui.Box { style: rst, w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
                                         v.on_click(Msg.SelectEnemy(r.opponent_champion_id))
                                         draw_portrait_frame(mut v, "im", champ_tex(s, s.main_textures, r.opponent_champion_id), champ_initials(nm), 26.0, ui.Color.clear(), 5.0)
-                                        v.text("nm", nm, st_cap_text(mut v, font_ui_med(12.5), col_ink()))
+                                        v.text("nm", nm, st_cap_text(mut v, font_ui_med(13.0), col_ink()))
                                         v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                                         v.text("wr", format_pct(r.win_rate), st_cap_text(mut v, font_num(12.0), wr_color(r.win_rate)))
                                     }
@@ -3473,7 +3568,7 @@ fn draw_build_draft_page(s: AppState, mut v: ui.View<Msg>) {
                             if s.matchup is .Some(m) {
                                 draw_tug_bar(mut v, "ms_tug", "ms_tug_anim", m.win_rate, 292.0, 7.0)
                                 if !m.insight.is_empty() {
-                                    v.text("ins", m.insight, v.style(ui.Style { font: font_ui(12.5), color: .Some(col_ink_soft()) }))
+                                    v.text("ins", m.insight, v.style(ui.Style { font: font_ui_obl(13.0), color: .Some(col_ink_soft()) }))
                                 }
                             }
                         }
@@ -3523,7 +3618,7 @@ fn draw_tier_list_page(s: AppState, mut v: ui.View<Msg>) {
             draw_sharp_tag(mut v, "tr", std.text.upper(s.tier.display_name()), col_gold_hi(), col_gold().with_alpha(0.16), ui.Color.clear())
         }
 
-        let tbl_st = v.style(ui.Style { bg: .Some(col_surface()), corners: ui.CornerShape.Squircle, radius: 12.0, pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
+        let tbl_st = v.style(ui.Style { bg: .Some(col_surface()), corners: ui.CornerShape.Squircle, radius: 14.0, pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
         v.col("tl_card", ui.Box { style: tbl_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             v.row("tl_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.col("c1", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }) { mut v => v.text("h", "#", hdr_st) }
@@ -3553,22 +3648,22 @@ fn draw_tier_list_page(s: AppState, mut v: ui.View<Msg>) {
                             v.row("tr_${i}", ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                                 v.on_click(Msg.OpenChampFromTierList(r.champion_id, r.role))
                                 v.row("c1", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                                    v.text("n", "${i + 1}", st_cap_text(mut v, font_num(12.5), col_ink_soft()))
-                                    if delta > 0 { v.text("d", "+$delta", st_cap_text(mut v, font_num(10.5), col_ok())) }
-                                    else if delta < 0 { v.text("d", "$delta", st_cap_text(mut v, font_num(10.5), col_bad())) }
+                                    v.text("n", "${i + 1}", st_cap_text(mut v, font_num_bold(13.0), col_ink_soft()))
+                                    if delta > 0 { v.text("d", "+$delta", st_cap_text(mut v, font_num(11.0), col_ok())) }
+                                    else if delta < 0 { v.text("d", "$delta", st_cap_text(mut v, font_num(11.0), col_bad())) }
                                 }
                                 v.row("c2", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                                    draw_portrait_frame(mut v, "im", champ_tex(s, s.main_textures, r.champion_id), champ_initials(nm), 32.0, ui.Color.clear(), 6.0)
+                                    draw_portrait_frame(mut v, "im", champ_tex(s, s.main_textures, r.champion_id), champ_initials(nm), 32.0, ui.Color.clear(), 8.0)
                                     v.col("m", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
-                                        v.text("nm", nm, st_cap_text(mut v, font_ui_semi(13.5), col_ink()))
-                                        v.text("rl", std.text.upper(r.role.display_name()), st_cap_text(mut v, font_label(10.5), col_ink_muted()))
+                                        v.text("nm", nm, st_cap_text(mut v, font_ui_bold(14.0), col_ink()))
+                                        v.text("rl", std.text.upper(r.role.display_name()), st_cap_text(mut v, font_label(10.0), col_ink_muted()))
                                     }
                                 }
                                 v.row("c3", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, align: .Center, justify: .Center }) { mut v =>
                                     draw_sharp_tag(mut v, "tb", opgg_tier_label(r.tier), tc, tc.with_alpha(0.16), ui.Color.clear())
                                 }
                                 v.row("c4", ui.Box { w: .Fixed { pt: 184.0 }, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                                    v.text("w", format_pct(r.win_rate), st_cap_text(mut v, font_num(12.5), wr_color(r.win_rate)))
+                                    v.text("w", format_pct(r.win_rate), st_cap_text(mut v, font_num(13.0), wr_color(r.win_rate)))
                                     draw_clean_bar(mut v, "hb", "tl_wr_${i}", r.win_rate, wr_color(r.win_rate), 102.0, 5.0)
                                 }
                                 v.col("c5", ui.Box { w: .Fixed { pt: 88.0 }, h: .Hug }) { mut v =>
@@ -3625,7 +3720,7 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                         draw_portrait_frame(mut v, "cp", champ_tex(s, s.main_textures, s.selected_champ_id), champ_initials(c_name), 68.0, col_gold().with_alpha(0.6), 10.0)
                         v.col("cm", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
                             v.text("e", "${std.text.upper(s.role.display_name())} · YOUR PICK", sec_lbl)
-                            v.text("n", std.text.upper(c_name), st_cap_text(mut v, font_display(38.0), col_ink()))
+                            v.text("n", std.text.upper(c_name), st_cap_text(mut v, font_display_black(40.0), col_ink()))
                         }
                     }
 
@@ -3633,7 +3728,7 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                         v.stack("g_wrap", ui.Box { w: .Fixed { pt: 138.0 }, h: .Fixed { pt: 138.0 }, align: .Center, justify: .Center }) { mut v =>
                             draw_matchup_wr_gauge(mut v, "mu_g", 138.0, wr)
                             v.col("lbls", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
-                                v.text("pct", format_pct(wr), st_cap_text(mut v, font_display_center(28.0), wr_color(wr)))
+                                v.text("pct", format_pct(wr), st_cap_text(mut v, font_num_bold_center(27.0), wr_color(wr)))
                                 v.text("sub", "WIN RATE", st_cap_text(mut v, font_label_center(10.0), col_ink_muted()))
                             }
                         }
@@ -3650,7 +3745,7 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                     v.row("er", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center, justify: .End }) { mut v =>
                         v.col("em", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .End }) { mut v =>
                             v.text("e", "OPPONENT", sec_lbl)
-                            v.text("n", std.text.upper(e_name), st_cap_text(mut v, font_display(38.0), col_ink()))
+                            v.text("n", std.text.upper(e_name), st_cap_text(mut v, font_display_black(40.0), col_ink()))
                         }
                         draw_portrait_frame(mut v, "ep", champ_tex(s, s.main_textures, s.selected_enemy_id), champ_initials(e_name), 68.0, col_bad().with_alpha(0.6), 10.0)
                     }
@@ -3667,27 +3762,27 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                     v.row("tel_cards", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
                         v.col("t1", ui.Box { style: kpi_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.text("l", "LANE KILL SHARE", sec_lbl)
-                            v.text("v", format_pct(lane_pct), st_cap_text(mut v, font_display(30.0), wr_color(lane_pct)))
+                            v.text("v", format_pct(lane_pct), st_cap_text(mut v, font_num_bold(29.0), wr_color(lane_pct)))
                         }
                         v.col("t2", ui.Box { style: kpi_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.text("l", "SOLO KILLS / GAME", sec_lbl)
-                            v.text("v", format_f64_2(m.lane_solo_kill.to_f64() / games_f), st_cap_text(mut v, font_display(30.0), col_gold_hi()))
+                            v.text("v", format_f64_2(m.lane_solo_kill.to_f64() / games_f), st_cap_text(mut v, font_num_bold(29.0), col_gold_hi()))
                         }
                         v.col("t3", ui.Box { style: kpi_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.text("l", "AVG KDA RATIO", sec_lbl)
-                            v.text("v", kda_str, st_cap_text(mut v, font_display(30.0), col_ink()))
+                            v.text("v", kda_str, st_cap_text(mut v, font_num_bold(29.0), col_ink()))
                         }
                         v.col("t4", ui.Box { style: kpi_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.text("l", "KILL PARTICIPATION", sec_lbl)
-                            v.text("v", format_pct(m.kill_contribution_rate), st_cap_text(mut v, font_display(30.0), col_blue()))
+                            v.text("v", format_pct(m.kill_contribution_rate), st_cap_text(mut v, font_num_bold(29.0), col_blue()))
                         }
                     }
                     if !m.insight.is_empty() {
-                        let ins_st = v.style(ui.Style { bg: .Some(col_surface()), corners: ui.CornerShape.Squircle, radius: 10.0, pad: ui.Insets.xy(16.0, 12.0) })
+                        let ins_st = v.style(ui.Style { bg: .Some(col_surface()), corners: ui.CornerShape.Squircle, radius: 13.0, pad: ui.Insets.xy(16.0, 13.0) })
                         v.row("ins_row", ui.Box { style: ins_st, w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                            v.rect("ins_bar", ui.Box { style: v.style(ui.Style { bg: .Some(col_gold_hi()), corners: ui.CornerShape.Capsule }), w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 20.0 } })
+                            v.rect("ins_bar", ui.Box { style: v.style(ui.Style { bg: .Some(col_gold_hi()), corners: ui.CornerShape.Capsule }), w: .Fixed { pt: 3.5 }, h: .Fixed { pt: 20.0 } })
                             draw_sharp_tag(mut v, "tag", "INSIGHT", col_gold_hi(), col_gold().with_alpha(0.18), ui.Color.clear())
-                            v.text("txt", m.insight, st_cap_text(mut v, font_ui_med(13.0), col_ink()))
+                            v.text("txt", m.insight, st_cap_text(mut v, font_ui_semi_obl(13.0), col_ink()))
                         }
                     }
                 }
@@ -3696,7 +3791,7 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                     let list_card = draw_card_style(mut v, 18.0, 16.0)
                     v.row("mu_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
                         v.col("hc", ui.Box { style: list_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                            v.text("t", "HARDEST COUNTERS", st_cap_text(mut v, font_label(11.5), col_bad()))
+                            v.text("t", "HARDEST COUNTERS", st_cap_text(mut v, font_label(12.0), col_bad()))
                             let lim = if ov.hard_counters.len() < 8 { ov.hard_counters.len() } else { 8 }
                             for i in 0..lim {
                                 let r = ov.hard_counters[i]
@@ -3708,12 +3803,12 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                                     v.text("nm", nm, st_cap_text(mut v, font_ui_med(13.0), col_ink()))
                                     v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                                     draw_clean_bar(mut v, "hb", "mhc_${i}", r.win_rate, wr_color(r.win_rate), 96.0, 5.0)
-                                    v.text("wr", format_pct(r.win_rate), st_cap_text(mut v, font_num(12.5), wr_color(r.win_rate)))
+                                    v.text("wr", format_pct(r.win_rate), st_cap_text(mut v, font_num(13.0), wr_color(r.win_rate)))
                                 }
                             }
                         }
                         v.col("bm", ui.Box { style: list_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                            v.text("t", "BEST MATCHUPS", st_cap_text(mut v, font_label(11.5), col_ok()))
+                            v.text("t", "BEST MATCHUPS", st_cap_text(mut v, font_label(12.0), col_ok()))
                             let lim = if ov.best_matchups.len() < 8 { ov.best_matchups.len() } else { 8 }
                             for i in 0..lim {
                                 let r = ov.best_matchups[i]
@@ -3725,7 +3820,7 @@ fn draw_matchups_page(s: AppState, mut v: ui.View<Msg>) {
                                     v.text("nm", nm, st_cap_text(mut v, font_ui_med(13.0), col_ink()))
                                     v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                                     draw_clean_bar(mut v, "hb", "mbm_${i}", r.win_rate, wr_color(r.win_rate), 96.0, 5.0)
-                                    v.text("wr", format_pct(r.win_rate), st_cap_text(mut v, font_num(12.5), wr_color(r.win_rate)))
+                                    v.text("wr", format_pct(r.win_rate), st_cap_text(mut v, font_num(13.0), wr_color(r.win_rate)))
                                 }
                             }
                         }
@@ -3774,7 +3869,7 @@ fn draw_live_team_col(
     team_kills: u64,
     mins: f64,
 ) {
-    let hdr_st = st_cap_text(mut v, font_label(10.5), col_ink_muted())
+    let hdr_st = st_cap_text(mut v, font_label(11.0), col_ink_muted())
     let card_st = draw_card_style(mut v, 14.0, 14.0)
     let team_scouts: Vec<PlayerScouting> = []
     for i in 0..lg.players.len() {
@@ -3789,7 +3884,7 @@ fn draw_live_team_col(
     v.col(key, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         v.row("th", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
             draw_dot(mut v, "td", accent, 8.0)
-            v.text("tt", title, st_cap_text(mut v, font_display(16.0), accent))
+            v.text("tt", title, st_cap_text(mut v, font_display_obl(17.0), accent))
             if !team_avg_lbl.is_empty() {
                 let rc = rank_tier_color(team_avg_tier)
                 draw_sharp_tag(mut v, "ta", "AVG $team_avg_lbl", rc, rc.with_alpha(0.16), ui.Color.clear())
@@ -3884,7 +3979,7 @@ fn draw_live_team_col(
                         v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                             v.row("w1", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                                 v.text("cn", truncate_chars(p.champion_name, 13), st_cap_text(mut v, font_ui_semi(13.0), col_ink()))
-                                v.text("lv", "L${p.level}", st_cap_text(mut v, font_num(10.5), col_ink_muted()))
+                                v.text("lv", "L${p.level}", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
                                 if p.is_dead {
                                     draw_sharp_tag(mut v, "dd", "${p.respawn_timer.to_u64()}s", col_bad(), col_bad().with_alpha(0.20), ui.Color.clear())
                                 } else {
@@ -3920,17 +4015,17 @@ fn draw_live_team_col(
                                         }
                                         let r_wr = (sc.recent_win_rate * 100.0 + 0.5).to_u64()
                                         v.row("rs", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                                            v.text("kd", r_kda, st_cap_text(mut v, font_num(10.5), kda_ratio_color(sc.recent_kda, sc.recent_perfect_kda)))
-                                            v.text("sp", "·", st_cap_text(mut v, font_ui(10.5), col_ink_muted()))
-                                            v.text("wr", "${r_wr}%", st_cap_text(mut v, font_num(10.5), wr_color(sc.recent_win_rate)))
+                                            v.text("kd", r_kda, st_cap_text(mut v, font_num(11.0), kda_ratio_color(sc.recent_kda, sc.recent_perfect_kda)))
+                                            v.text("sp", "·", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
+                                            v.text("wr", "${r_wr}%", st_cap_text(mut v, font_num(11.0), wr_color(sc.recent_win_rate)))
                                         }
                                     } else {
-                                        v.text("nh", "No history", st_cap_text(mut v, font_ui(10.5), col_ink_muted()))
+                                        v.text("nh", "No history", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
                                     }
                                 },
                                 .None => {
                                     if s.live_scouting_in_flight {
-                                        v.text("sc", "Scouting...", st_cap_text(mut v, font_ui(10.5), col_ink_muted()))
+                                        v.text("sc", "Scouting...", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
                                     } else {
                                         v.text("em", "—", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
                                         if s.lcu_creds.is_none() {
@@ -3942,13 +4037,13 @@ fn draw_live_team_col(
                         }
                         v.col("kda_col", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, gap: 4.0 }) { mut v =>
                             v.row("kda", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-                                v.text("k", "${p.kills}", st_cap_text(mut v, font_num(12.5), col_ink()))
+                                v.text("k", "${p.kills}", st_cap_text(mut v, font_num(13.0), col_ink()))
                                 v.text("s1", "/", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
-                                v.text("d", "${p.deaths}", st_cap_text(mut v, font_num(12.5), col_bad()))
+                                v.text("d", "${p.deaths}", st_cap_text(mut v, font_num(13.0), col_bad()))
                                 v.text("s2", "/", st_cap_text(mut v, font_ui(11.0), col_ink_muted()))
-                                v.text("a", "${p.assists}", st_cap_text(mut v, font_num(12.5), col_ink_soft()))
+                                v.text("a", "${p.assists}", st_cap_text(mut v, font_num(13.0), col_ink_soft()))
                             }
-                            v.text("kr", live_kda_lbl, st_cap_text(mut v, font_num(10.5), kda_ratio_color(live_kda_val, live_perfect)))
+                            v.text("kr", live_kda_lbl, st_cap_text(mut v, font_num(11.0), kda_ratio_color(live_kda_val, live_perfect)))
                         }
                         v.col("cs_col", ui.Box { w: .Fixed { pt: 86.0 }, h: .Hug, gap: 5.0 }) { mut v =>
                             v.text("cs", "${p.creep_score} · ${format_f64_1(cspm)}/m", st_cap_text(mut v, font_num(11.0), col_ink_soft()))
@@ -3983,7 +4078,7 @@ fn draw_champ_select_slot(
             draw_portrait_frame(mut v, "pt", champ_tex(s, s.main_textures, champ_id), champ_initials(nm), 36.0, port_ring, 7.0)
             v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 v.row("t1", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
-                    v.text("nm", nm, st_cap_text(mut v, font_ui_semi(13.5), col_ink()))
+                    v.text("nm", nm, st_cap_text(mut v, font_ui_semi(14.0), col_ink()))
                     if is_me {
                         draw_sharp_tag(mut v, "you", "YOU", col_gold_hi(), col_gold().with_alpha(0.20), ui.Color.clear())
                     }
@@ -3996,7 +4091,7 @@ fn draw_champ_select_slot(
             }
         } else {
             draw_portrait_frame(mut v, "pt", .None, "?", 36.0, ui.Color.clear(), 7.0)
-            v.text("wait", "Selecting champion...", st_cap_text(mut v, font_ui(12.5), col_ink_muted()))
+            v.text("wait", "Selecting champion...", st_cap_text(mut v, font_ui(13.0), col_ink_muted()))
         }
     }
 }
@@ -4030,19 +4125,19 @@ fn draw_champ_select_live_page(s: AppState, cs: ChampSelectState, mut v: ui.View
                                 draw_sharp_tag(mut v, "cs_t", "CHAMP SELECT · LIVE", col_gold_hi(), col_gold().with_alpha(0.18), ui.Color.clear())
                                 v.text("ph", phase_lbl, st_cap_text(mut v, font_label(11.0), col_ink_soft()))
                             }
-                            v.text("mn", std.text.upper(my_nm), st_cap_text(mut v, font_display(32.0), col_ink()))
-                            v.text("sub", "${cs.my_role.display_name()} · Tracking draft dynamically before game start", st_cap_text(mut v, font_ui(12.5), col_ink_soft()))
+                            v.text("mn", std.text.upper(my_nm), st_cap_text(mut v, font_display_black(34.0), col_ink()))
+                            v.text("sub", "${cs.my_role.display_name()} · Tracking draft dynamically before game start", st_cap_text(mut v, font_ui_obl(13.0), col_ink_soft()))
                         }
                     }
                     v.col("sp_c", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                     v.row("draft_cnt", ui.Box { w: .Hug, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
                         v.col("al_c", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                            v.text("n", "${cs.ally_champion_ids.len()}/5", st_cap_text(mut v, font_display(28.0), col_blue()))
+                            v.text("n", "${cs.ally_champion_ids.len()}/5", st_cap_text(mut v, font_num_bold(28.0), col_blue()))
                             v.text("l", "ALLIES", st_cap_text(mut v, font_label(10.0), col_ink_muted()))
                         }
-                        v.text("vs", "VS", st_cap_text(mut v, font_display(18.0), col_ink_muted()))
+                        v.text("vs", "VS", st_cap_text(mut v, font_display_obl(19.0), col_ink_muted()))
                         v.col("en_c", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                            v.text("n", "${cs.enemy_champion_ids.len()}/5", st_cap_text(mut v, font_display(28.0), col_red()))
+                            v.text("n", "${cs.enemy_champion_ids.len()}/5", st_cap_text(mut v, font_num_bold(28.0), col_red()))
                             v.text("l", "ENEMIES", st_cap_text(mut v, font_label(10.0), col_ink_muted()))
                         }
                     }
@@ -4054,9 +4149,9 @@ fn draw_champ_select_live_page(s: AppState, cs: ChampSelectState, mut v: ui.View
                     v.col("allies", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
                         v.row("ah", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
                             draw_dot(mut v, "ad", col_blue(), 8.0)
-                            v.text("at", "YOUR TEAM", st_cap_text(mut v, font_display(17.0), col_blue()))
+                            v.text("at", "YOUR TEAM", st_cap_text(mut v, font_display_obl(18.0), col_blue()))
                             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                            v.text("ac", "${cs.ally_champion_ids.len()}/5 LOCKED", st_cap_text(mut v, font_num(11.5), col_ink_muted()))
+                            v.text("ac", "${cs.ally_champion_ids.len()}/5 LOCKED", st_cap_text(mut v, font_num(12.0), col_ink_muted()))
                         }
                         for i in 0..5 {
                             let cid: u64 = if i < cs.ally_champion_ids.len() { cs.ally_champion_ids[i] } else { 0 }
@@ -4067,9 +4162,9 @@ fn draw_champ_select_live_page(s: AppState, cs: ChampSelectState, mut v: ui.View
                     v.col("enemies", ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
                         v.row("eh", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
                             draw_dot(mut v, "ed", col_red(), 8.0)
-                            v.text("et", "ENEMY TEAM", st_cap_text(mut v, font_display(17.0), col_red()))
+                            v.text("et", "ENEMY TEAM", st_cap_text(mut v, font_display_obl(18.0), col_red()))
                             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                            v.text("ec", "${cs.enemy_champion_ids.len()}/5 LOCKED", st_cap_text(mut v, font_num(11.5), col_ink_muted()))
+                            v.text("ec", "${cs.enemy_champion_ids.len()}/5 LOCKED", st_cap_text(mut v, font_num(12.0), col_ink_muted()))
                         }
                         for i in 0..5 {
                             let cid: u64 = if i < cs.enemy_champion_ids.len() { cs.enemy_champion_ids[i] } else { 0 }
@@ -4100,17 +4195,17 @@ fn draw_champ_select_live_page(s: AppState, cs: ChampSelectState, mut v: ui.View
                         if s.matchup is .Some(mu) {
                             let en_nm = champ_name(s.catalog, s.selected_enemy_id)
                             v.row("mr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-                                v.text("pair", "$my_nm vs $en_nm", st_cap_text(mut v, font_ui_semi(14.5), col_ink()))
+                                v.text("pair", "$my_nm vs $en_nm", st_cap_text(mut v, font_ui_semi(15.0), col_ink()))
                                 v.text("wr", "${format_pct(mu.win_rate)} WR", st_cap_text(mut v, font_num(14.0), wr_color(mu.win_rate)))
                                 if !mu.verdict.is_empty() {
                                     draw_sharp_tag(mut v, "vd", mu.verdict, wr_color(mu.win_rate), wr_color(mu.win_rate).with_alpha(0.16), ui.Color.clear())
                                 }
                             }
                             if !mu.insight.is_empty() {
-                                v.text("ins", mu.insight, v.style(ui.Style { font: font_ui(12.5), color: .Some(col_ink_soft()) }))
+                                v.text("ins", mu.insight, v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
                             }
                         } else {
-                            v.text("mw", "Waiting for lane opponent pick to load matchup analytics...", v.style(ui.Style { font: font_ui(12.5), color: .Some(col_ink_muted()) }))
+                            v.text("mw", "Waiting for lane opponent pick to load matchup analytics...", v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_muted()) }))
                         }
                     }
                     v.col("bld_prep", ui.Box { style: card_st, w: .Fixed { pt: 400.0 }, h: .Hug, gap: 10.0 }) { mut v =>
@@ -4124,8 +4219,9 @@ fn draw_champ_select_live_page(s: AppState, cs: ChampSelectState, mut v: ui.View
                             draw_item_chain(mut v, "cs_core", s.main_textures, prog.view_of(), 34.0)
                         }
                         v.row("cs_acts", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                            draw_chamfer_gold_cta(mut v, "cs_exp", "IMPORT RUNES", "Ctrl+R", 178.0, Msg.ExportRunes)
-                            draw_chamfer_gold_cta(mut v, "cs_hud", if s.show_hud { "HUD ARMED" } else { "ARM HUD" }, "", 156.0, Msg.ToggleHud)
+                            draw_chamfer_gold_cta(mut v, "cs_exp", "IMPORT RUNES", "", 0.0, Msg.ExportRunes)
+                            draw_chamfer_gold_cta(mut v, "cs_itm", "EXPORT ITEMS", "", 0.0, Msg.ExportItemSet)
+                            draw_chamfer_gold_cta(mut v, "cs_hud", if s.show_hud { "HUD ON" } else { "HUD OFF" }, "", 0.0, Msg.ToggleHud)
                         }
                     }
                 }
@@ -4182,30 +4278,30 @@ fn draw_live_page(s: AppState, mut v: ui.View<Msg>) {
                                         draw_sharp_tag(mut v, "live_t", "LIVE", col_ok(), col_ok().with_alpha(0.18), ui.Color.clear())
                                         v.text("gm", if lg.game_mode.is_empty() { "MATCH" } else { std.text.upper(lg.game_mode) }, st_cap_text(mut v, font_label(11.0), col_ink_soft()))
                                     }
-                                    v.text("an", std.text.upper(act_nm), st_cap_text(mut v, font_display(34.0), col_ink()))
+                                    v.text("an", std.text.upper(act_nm), st_cap_text(mut v, font_display_black(36.0), col_ink()))
                                     v.row("kpi_r", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
                                         v.text("lv", "LVL $my_lvl", st_cap_text(mut v, font_num(12.0), col_ink_soft()))
-                                        v.text("kd", my_kda, st_cap_text(mut v, font_num(12.5), col_ink()))
+                                        v.text("kd", my_kda, st_cap_text(mut v, font_num_bold(13.0), col_ink()))
                                         v.text("cs", my_cs, st_cap_text(mut v, font_num(12.0), col_blue()))
-                                        v.text("gl", "${lg.current_gold.to_u64()}g", st_cap_text(mut v, font_num(12.5), col_gold_hi()))
+                                        v.text("gl", "${lg.current_gold.to_u64()}g", st_cap_text(mut v, font_num_bold(13.0), col_gold_hi()))
                                     }
                                 }
                             }
                             v.col("sp_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                             v.col("scoreboard", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                 v.row("sb_nums", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, justify: .Center }) { mut v =>
-                                    v.text("bk", "$blue_kills", st_cap_text(mut v, font_display(36.0), col_blue()))
+                                    v.text("bk", "$blue_kills", st_cap_text(mut v, font_display_black(38.0), col_blue()))
                                     v.col("clk_b", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                                        v.text("ct", format_mmss(lg.game_time.to_u64()), st_cap_text(mut v, font_num_center(22.0), col_gold_hi()))
+                                        v.text("ct", format_mmss(lg.game_time.to_u64()), st_cap_text(mut v, font_num_bold_center(22.0), col_gold_hi()))
                                         v.text("cl", "CLOCK", st_cap_text(mut v, font_label_center(10.0), col_ink_muted()))
                                     }
-                                    v.text("rk", "$red_kills", st_cap_text(mut v, font_display(36.0), col_red()))
+                                    v.text("rk", "$red_kills", st_cap_text(mut v, font_display_black(38.0), col_red()))
                                 }
                                 let kill_tot = blue_kills + red_kills
                                 let kill_r = if kill_tot > 0 { blue_kills.to_f64() / kill_tot.to_f64() } else { 0.5 }
                                 draw_tug_bar(mut v, "kill_tug", "live_kill_tug", kill_r, 236.0, 6.0)
                                 let gd_col = if gsum.est_diff_blue_minus_red > 0 { col_blue() } else if gsum.est_diff_blue_minus_red < 0 { col_red() } else { col_ink_muted() }
-                                v.text("gold_d", "EST GOLD ${format_signed_gold(gsum.est_diff_blue_minus_red)}", st_cap_text(mut v, font_num_center(11.5), gd_col))
+                                v.text("gold_d", "EST GOLD ${format_signed_gold(gsum.est_diff_blue_minus_red)}", st_cap_text(mut v, font_num_center(12.0), gd_col))
                             }
                             v.col("sp_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                             v.row("obj_rings", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
@@ -4229,7 +4325,7 @@ fn draw_live_page(s: AppState, mut v: ui.View<Msg>) {
                             v.col("events_col", ui.Box { style: tac_card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                                 v.text("eh", "RECENT MATCH EVENTS", sec_lbl)
                                 if lg.events.is_empty() {
-                                    v.text("ee", "Streaming public events from Riot Live Client Data API (127.0.0.1:2999).", v.style(ui.Style { font: font_ui(12.5), color: .Some(col_ink_muted()) }))
+                                    v.text("ee", "Streaming public events from Riot Live Client Data API (127.0.0.1:2999).", v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_muted()) }))
                                 } else {
                                     let ev_n = lg.events.len()
                                     let start_ix: u64 = if ev_n > 6 { ev_n - 6 } else { 0 }
@@ -4239,9 +4335,9 @@ fn draw_live_page(s: AppState, mut v: ui.View<Msg>) {
                                         let actor_label = format_live_actor(ev.killer_name)
                                         let e_col = if ev.event_name.contains("Dragon") || ev.event_name.contains("Baron") { col_gold_hi() } else if ev.event_name.contains("Turret") { col_warn() } else { col_ink_soft() }
                                         v.row("ev_${idx}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
-                                            v.text("tm", format_mmss(ev.event_time.to_u64()), st_cap_text(mut v, font_num(11.5), col_ink_muted()))
-                                            v.text("en", ev_label, st_cap_text(mut v, font_ui_semi(12.5), e_col))
-                                            if !actor_label.is_empty() { v.text("kl", actor_label, st_cap_text(mut v, font_ui(12.5), col_ink_soft())) }
+                                            v.text("tm", format_mmss(ev.event_time.to_u64()), st_cap_text(mut v, font_num(12.0), col_ink_muted()))
+                                            v.text("en", ev_label, st_cap_text(mut v, font_ui_semi(13.0), e_col))
+                                            if !actor_label.is_empty() { v.text("kl", actor_label, st_cap_text(mut v, font_ui(13.0), col_ink_soft())) }
                                         }
                                     }
                                 }
@@ -4256,7 +4352,7 @@ fn draw_live_page(s: AppState, mut v: ui.View<Msg>) {
                                     for iid in fb.late_ids { if prog.len() < 6 { prog.push(iid) } }
                                     draw_item_chain(mut v, "live_core", s.main_textures, prog.view_of(), 36.0)
                                 }
-                                draw_chamfer_gold_cta(mut v, "live_hud_cta", if s.show_hud { "DISARM OVERLAY HUD" } else { "ARM OVERLAY HUD" }, "Ctrl+H", 244.0, Msg.ToggleHud)
+                                draw_chamfer_gold_cta(mut v, "live_hud_cta", if s.show_hud { "TURN HUD OFF" } else { "TURN HUD ON" }, "", 0.0, Msg.ToggleHud)
                             }
                         }
                         draw_source_footer(mut v, "live_src", "Source: Riot Live Client Data API (127.0.0.1:2999) + Local League Client (LCU) Ranked & Recent Match History")
@@ -4280,11 +4376,11 @@ fn draw_live_page(s: AppState, mut v: ui.View<Msg>) {
 
                 v.row("st_fg", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(52.0, 52.0), align: .Center }) { mut v =>
                     v.col("copy", ui.Box { w: .Fixed { pt: 500.0 }, h: .Hug, gap: 16.0 }) { mut v =>
-                        draw_sharp_tag(mut v, "ey", "AUTO-SHOW HUD ARMED · 127.0.0.1:2999", col_gold_hi(), col_gold().with_alpha(0.16), ui.Color.clear())
-                        v.text("ttl", "AWAITING NEXT\nMATCH", v.style(ui.Style { font: font_display(48.0), color: .Some(col_ink()) }))
-                        v.text("desc", "The floating HUD stays hidden until your game starts, then automatically positions itself clear of League's Minimap, Ability Bar, Chat, and Score Strip — with live level-up prompts.", v.style(ui.Style { font: font_ui(13.5), color: .Some(col_ink_soft()) }))
+                        draw_sharp_tag(mut v, "ey", "AUTO-SHOW HUD ON · 127.0.0.1:2999", col_ok(), col_ok().with_alpha(0.16), ui.Color.clear())
+                        v.text("ttl", "AWAITING NEXT\nMATCH", v.style(ui.Style { font: font_display_black(50.0), color: .Some(col_ink()) }))
+                        v.text("desc", "The floating HUD stays hidden until your game starts, then automatically positions itself clear of League's Minimap, Ability Bar, Chat, and Score Strip — with live level-up prompts.", v.style(ui.Style { font: font_ui_obl(14.0), color: .Some(col_ink_soft()) }))
                         v.rect("gp", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 4.0 } })
-                        draw_chamfer_gold_cta(mut v, "hud_go", if s.show_hud { "HUD ARMED (ON GAME START)" } else { "ARM OVERLAY HUD" }, "Ctrl+H", 276.0, Msg.ToggleHud)
+                        draw_chamfer_gold_cta(mut v, "hud_go", if s.show_hud { "HUD ON" } else { "HUD OFF" }, "", 0.0, Msg.ToggleHud)
                     }
                 }
             }
@@ -4304,25 +4400,25 @@ fn hud_diff_color(n: i64) -> ui.Color {
 
 fn draw_hud_card(s: AppState, texs: Map<str, TexEntry>, is_preview: bool, mut v: ui.View<Msg>) {
     let alpha = clamp01_f32(s.hud_opacity_pct.to_f32() / 100.0)
-    let brd_alpha = 0.04 + alpha * 0.08
-    let shd_alpha = alpha * 0.30
+    let brd_alpha = 0.03 + alpha * 0.055
+    let shd_alpha = alpha * 0.22
     let card_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(9, 11, 15, alpha)),
         border_w: 1.0,
         border: .Some(ui.Color.srgb(255, 255, 255, brd_alpha)),
         corners: ui.CornerShape.Squircle,
-        radius: 9.0,
-        shadow_blur: 12.0,
-        shadow_dy: 4.0,
+        radius: 7.0,
+        shadow_blur: 8.0,
+        shadow_dy: 2.0,
         shadow_alpha: shd_alpha,
         clip_children: true,
     })
-    let div_col = ui.Color.srgb(255, 255, 255, 0.065)
-    let vdiv_col = ui.Color.srgb(255, 255, 255, 0.11)
-    let label_col = ui.Color.srgb(152, 160, 173, 1.0)
+    let div_col = ui.Color.srgb(255, 255, 255, 0.055)
+    let vdiv_col = ui.Color.srgb(255, 255, 255, 0.09)
+    let label_col = ui.Color.srgb(144, 152, 165, 1.0)
     let ink_main = ui.Color.srgb(246, 247, 249, 1.0)
     let ink_soft = ui.Color.srgb(216, 220, 227, 1.0)
-    let hint_col = ui.Color.srgb(255, 255, 255, 0.34)
+    let hint_col = ui.Color.srgb(255, 255, 255, 0.30)
     let c_name = champ_name(s.catalog, s.selected_champ_id)
 
     let has_data = s.live_game.is_some() || is_preview
@@ -4373,91 +4469,97 @@ fn draw_hud_card(s: AppState, texs: Map<str, TexEntry>, is_preview: bool, mut v:
     let bar_col = if tel.baron_urgent && !tel.baron_alive { col_warn() } else { ink_soft }
     let bar_txt = if tel.baron_alive { "BAR" } else { "BAR ${format_mmss(tel.baron_secs)}" }
 
+    let (prev_w, _) = hud_window_size_for(s, is_preview)
     v.col(
         if is_preview { "hud_prev" } else { "hud_root" },
-        ui.Box { style: card_st, w: if is_preview { .Fixed { pt: 488.0 } } else { .Fill }, h: if is_preview { .Hug } else { .Fill }, gap: 0.0 },
+        ui.Box { style: card_st, w: if is_preview { .Fixed { pt: prev_w } } else { .Fill }, h: if is_preview { .Hug } else { .Fill }, gap: 0.0 },
     ) { mut v =>
-        // Row 1: Discrete single-line high-legibility telemetry bar (no portrait, clock, or neon pills).
-        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        // Row 1: Discreet ultra-compact telemetry bar (34pt tall).
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             if s.hud_show_pace {
-                v.row("cs_grp", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    v.text("csl", "CS", st_cap_text(mut v, font_label(11.0), label_col))
-                    v.text("csm", "${format_f64_1(tel.cs_per_min)}/m", st_cap_text(mut v, font_num(15.5), ink_main))
-                    v.text("csd", format_signed_i64(tel.cs_diff), st_cap_text(mut v, font_num(13.5), hud_diff_color(tel.cs_diff)))
+                v.row("cs_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.text("csl", "CS", st_cap_text(mut v, font_label(9.5), label_col))
+                    v.text("csm", "${format_f64_1(tel.cs_per_min)}", st_cap_text(mut v, font_hud(11.5), ink_main))
+                    v.text("csd", format_signed_i64(tel.cs_diff), st_cap_text(mut v, font_hud(10.0), hud_diff_color(tel.cs_diff)))
                 }
-                v.rect("vd1", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 } })
-                v.row("kp_grp", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    v.text("kpl", "KP", st_cap_text(mut v, font_label(11.0), label_col))
-                    v.text("kpv", "${tel.kp_pct}%", st_cap_text(mut v, font_num(15.5), ink_main))
+                v.rect("vd1", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 11.0 } })
+                v.row("kp_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.text("kpl", "KP", st_cap_text(mut v, font_label(9.5), label_col))
+                    v.text("kpv", "${tel.kp_pct}%", st_cap_text(mut v, font_hud(11.5), ink_main))
+                    if tel.level_diff != 0 {
+                        v.text("lvd", "L${format_signed_i64(tel.level_diff)}", st_cap_text(mut v, font_hud(10.0), hud_diff_color(tel.level_diff)))
+                    }
                 }
-                if tel.level_diff != 0 {
-                    v.text("lvd", "L${format_signed_i64(tel.level_diff)}", st_cap_text(mut v, font_num(13.5), hud_diff_color(tel.level_diff)))
+                v.rect("vd_gd", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 11.0 } })
+                v.row("gd_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.text("gdl", "GD", st_cap_text(mut v, font_label(9.5), label_col))
+                    v.text("gdv", format_signed_gold(tel.lane_gold_diff), st_cap_text(mut v, font_hud(11.0), hud_diff_color(tel.lane_gold_diff)))
                 }
-                v.rect("vd_gd", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 } })
-                v.row("gd_grp", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    v.text("gdl", "GD", st_cap_text(mut v, font_label(11.0), label_col))
-                    v.text("gdv", format_signed_gold(tel.lane_gold_diff), st_cap_text(mut v, font_num(13.5), hud_diff_color(tel.lane_gold_diff)))
+                v.rect("vd_tg", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 11.0 } })
+                v.row("tg_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.text("tgl", "TG", st_cap_text(mut v, font_label(9.5), label_col))
+                    v.text("tgv", format_signed_gold(tel.team_gold_diff), st_cap_text(mut v, font_hud(11.0), hud_diff_color(tel.team_gold_diff)))
                 }
             }
             if has_objs {
                 if s.hud_show_pace {
-                    v.rect("vd2", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 } })
+                    v.rect("vd2", ui.Box { style: v.style(ui.Style { bg: .Some(vdiv_col) }), w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 11.0 } })
                 }
-                v.row("dr_grp", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    draw_dot(mut v, "drd", drg_dot, 7.0)
-                    v.text("drt", drg_txt, st_cap_text(mut v, font_num(13.5), drg_col))
+                v.row("dr_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center }) { mut v =>
+                    draw_dot(mut v, "drd", drg_dot, 5.0)
+                    v.text("drt", drg_txt, st_cap_text(mut v, font_hud(10.5), drg_col))
                 }
-                v.row("br_grp", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    draw_dot(mut v, "brd", bar_dot, 7.0)
-                    v.text("brt", bar_txt, st_cap_text(mut v, font_num(13.5), bar_col))
+                v.row("br_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center }) { mut v =>
+                    draw_dot(mut v, "brd", bar_dot, 5.0)
+                    v.text("brt", bar_txt, st_cap_text(mut v, font_hud(10.5), bar_col))
                 }
             }
             if !s.hud_show_pace && !has_objs {
-                v.text("fb", "HUD · ${s.matchup_hotkey.short_label()}", st_cap_text(mut v, font_num(13.0), label_col))
+                v.text("fb", "HUD · ${s.matchup_hotkey.short_label()}", st_cap_text(mut v, font_hud(11.0), label_col))
             }
             v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
             if tel.recall_ready && has_data {
-                v.row("buy_grp", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    draw_dot(mut v, "gd", col_gold_hi(), 7.0)
-                    v.text("gv", "${tel.current_gold}g", st_cap_text(mut v, font_num(13.5), col_gold_hi()))
+                v.row("buy_grp", ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center }) { mut v =>
+                    draw_dot(mut v, "gd", col_gold_hi(), 5.0)
+                    v.text("gv", format_gold(tel.current_gold), st_cap_text(mut v, font_hud(10.5), col_gold_hi()))
                 }
             }
         }
 
-        // Row 2: Slim next-items strip (only when items exist).
+        // Row 2: Slim next-items strip (30pt tall, only when items exist).
         if has_items {
             v.rect("hr_it", ui.Box { style: v.style(ui.Style { bg: .Some(div_col) }), w: .Fill, h: .Fixed { pt: 1.0 } })
-            v.row("items_row", ui.Box { w: .Fill, h: .Fixed { pt: 37.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-                v.text("il", "BUILD", st_cap_text(mut v, font_label(11.0), label_col))
-                v.row("ic_row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("items_row", ui.Box { w: .Fill, h: .Fixed { pt: 29.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                v.text("il", "NEXT", st_cap_text(mut v, font_label(9.5), label_col))
+                v.row("ic_row", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     let lim = if hud_items.len() < 5 { hud_items.len() } else { 5 }
                     for i in 0..lim {
                         let iid = hud_items[i]
-                        draw_portrait_frame(mut v, "it_${i}", tex_opt(texs, "item:$iid"), "I", 26.0, ui.Color.clear(), 5.0)
+                        draw_portrait_frame(mut v, "it_${i}", tex_opt(texs, "item:$iid"), "I", 20.0, ui.Color.clear(), 4.0)
                     }
                 }
                 v.col("sp_i", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                v.text("hk_m", s.matchup_hotkey.short_label(), st_cap_text(mut v, font_kbd(11.0), hint_col))
+                v.text("hk_m", s.matchup_hotkey.short_label(), st_cap_text(mut v, font_kbd(9.5), hint_col))
             }
         }
 
-        // Row 3: Compact dynamic level-up prompt (ONLY when unspent skill point exists).
+        // Row 3: Compact dynamic level-up prompt (30pt tall, ONLY when unspent skill point exists).
         if show_lvl {
             let ac = skill_key_color(lvl_prompt.recommended_key)
             v.rect("hr_lu", ui.Box { style: v.style(ui.Style { bg: .Some(div_col) }), w: .Fill, h: .Fixed { pt: 1.0 } })
             let lu_st = v.style(ui.Style {
-                bg: .Some(ac.with_alpha(0.16)),
-                pad: ui.Insets.xy(14.0, 0.0),
+                bg: .Some(ac.with_alpha(0.14)),
+                pad: ui.Insets.xy(9.0, 0.0),
             })
-            v.row("lvl_up", ui.Box { style: lu_st, w: .Fill, h: .Fixed { pt: 37.0 }, gap: 9.0, align: .Center }) { mut v =>
+            v.row("lvl_up", ui.Box { style: lu_st, w: .Fill, h: .Fixed { pt: 29.0 }, gap: 7.0, align: .Center }) { mut v =>
                 let badge_st = v.style(ui.Style { bg: .Some(ac), corners: ui.CornerShape.Squircle, radius: 5.0 })
-                v.row("lk", ui.Box { style: badge_st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
-                    v.text("k", lvl_prompt.recommended_key, st_cap_text(mut v, font_display_center(16.0), col_chrome()))
+                v.row("lk", ui.Box { style: badge_st, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.text("k", lvl_prompt.recommended_key, st_cap_text(mut v, font_display_black_center(12.5), col_chrome()))
                 }
                 let rank_suffix = if lvl_prompt.next_rank > 0 { " · R${lvl_prompt.next_rank}" } else { "" }
-                v.text("lt", "UP ${lvl_prompt.recommended_key}$rank_suffix", st_cap_text(mut v, font_ui_bold(13.5), ink_main))
+                v.text("lt", "UP ${lvl_prompt.recommended_key}$rank_suffix", st_cap_text(mut v, font_hud(11.5), ink_main))
                 v.col("sp_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                draw_kbd_chip(mut v, "hk", "Ctrl+${lvl_prompt.recommended_key}", ink_soft, ui.Color.srgb(0, 0, 0, 0.30), ui.Color.clear())
+                draw_kbd_chip(mut v, "hk", "Ctrl+${lvl_prompt.recommended_key}", ink_soft, ui.Color.srgb(0, 0, 0, 0.28), ui.Color.clear())
             }
         }
     }
@@ -4552,7 +4654,7 @@ fn draw_matchup_pill(
         corners: ui.CornerShape.Capsule,
         pad: ui.Insets.xy(10.0, 5.0),
     })
-    let txt_st = st_cap_text(mut v, font_label_center(font_sz), fg)
+    let txt_st = st_cap_text(mut v, font_pill_center(font_sz), fg)
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
         v.text("t", label, txt_st)
     }
@@ -4569,35 +4671,63 @@ fn draw_matchup_player_card(
     panel_alpha: f32,
     mins: f64,
     is_even_row: bool,
+    row_h: f32,
 ) {
+    let sc_opt: Option<PlayerScouting> = match p_opt {
+        .Some(p) => matchup_preview_player_scouting(s, p),
+        .None => .None,
+    }
+    let pm_gid: u64 = match sc_opt {
+        .Some(sc) => if sc.premade_size >= 2 && sc.premade_group_id > 0 { sc.premade_group_id } else { 0u64 },
+        .None => 0u64,
+    }
+    let is_duo = pm_gid > 0
+    let pm_col = match p_opt {
+        .Some(p) => if is_duo { premade_group_color(p.team, pm_gid) } else { ui.Color.clear() },
+        .None => ui.Color.clear(),
+    }
+
     let base_bg = match p_opt {
         .Some(p) => if p.is_active_player {
-            col_gold().with_alpha(if panel_alpha < 0.35 { 0.22 } else { 0.16 })
+            col_gold().with_alpha(if panel_alpha < 0.35 { 0.22 } else { 0.17 })
+        } else if is_duo {
+            pm_col.with_alpha(0.10)
         } else if is_even_row {
-            ui.Color.srgb(255, 255, 255, 0.03)
+            ui.Color.srgb(255, 255, 255, 0.032)
         } else {
             ui.Color.srgb(16, 17, 23, panel_alpha * 0.68)
         },
         .None => ui.Color.srgb(16, 17, 23, panel_alpha * 0.45),
+    }
+    let border_col = match p_opt {
+        .Some(p) => if p.is_active_player {
+            col_gold_hi().with_alpha(0.55)
+        } else if is_duo {
+            pm_col.with_alpha(0.45)
+        } else {
+            team_accent.with_alpha(0.18)
+        },
+        .None => team_accent.with_alpha(0.14),
     }
     let card_st = v.style(ui.Style {
         bg: .Some(base_bg),
         corners: ui.CornerShape.Squircle,
         radius: 9.0,
         border_w: 1.0,
-        border: .Some(team_accent.with_alpha(0.18)),
-        pad: ui.Insets.xy(12.0, 9.0),
+        border: .Some(border_col),
+        pad: ui.Insets.xy(10.0, 6.0),
     })
 
     let .Some(p) = p_opt else {
-        v.row(key, ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: 90.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row(key, ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: row_h }, align: .Center, justify: .Center }) { mut v =>
             v.text("empty", "—", st_cap_text(mut v, font_num(14.0), col_ink_muted()))
         }
         return
     }
 
-    let sc_opt = matchup_preview_player_scouting(s, p)
     let cspm = p.creep_score.to_f64() / mins
+    let cs_ratio = cspm / 10.0
+    let cs_bar_col = if cspm >= 7.5 { col_ok() } else if cspm >= 5.5 { col_gold_hi() } else { hud_ink_muted() }
     let live_kda_str = format_kda_ratio(p.kills, p.deaths, p.assists)
     let live_perfect = p.deaths == 0 && (p.kills + p.assists) > 0
     let live_kda_val = if p.deaths == 0 {
@@ -4605,14 +4735,21 @@ fn draw_matchup_player_card(
     } else {
         (p.kills + p.assists).to_f64() / p.deaths.to_f64()
     }
-    let port_ring = if p.is_active_player { col_gold_hi() } else { team_accent.with_alpha(0.45) }
+    let live_kda_lbl = if live_perfect { "Perf".clone() } else { live_kda_str }
+    let port_ring = if p.is_active_player {
+        col_gold_hi()
+    } else if is_duo {
+        pm_col.with_alpha(0.85)
+    } else {
+        team_accent.with_alpha(0.45)
+    }
     let est_g = estimate_player_gold(p, lg.game_time, lg.current_gold)
 
-    v.col(key, ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: 90.0 }, gap: 7.0, justify: .Center }) { mut v =>
-        // Top line: Portrait + Spells + Runes + Champion/Name + Live KDA/CS + Items
+    v.col(key, ui.Box { style: card_st, w: .Fill, h: .Fixed { pt: row_h }, gap: 5.0, justify: .Center }) { mut v =>
+        // Top line: Portrait + Spells + Runes + Champ/Name + Live K/D/A & CS Bar + Items & Gold
         v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center }) { mut v =>
             draw_portrait_frame(mut v, "pt", champ_tex_by_name(s, texs, p.champion_name), champ_initials(p.champion_name), 38.0, port_ring, 7.0)
-            v.col("sp_s", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.col("sp_s", ui.Box { w: .Fixed { pt: 17.0 }, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
                 let s1_tex: Option<TexEntry> = if p.spell1_key.is_empty() { .None } else { tex_opt(texs, "spellk:${p.spell1_key}") }
                 let s2_tex: Option<TexEntry> = if p.spell2_key.is_empty() { .None } else { tex_opt(texs, "spellk:${p.spell2_key}") }
                 draw_portrait_frame(mut v, "s1", s1_tex, "D", 17.0, ui.Color.clear(), 4.0)
@@ -4625,67 +4762,77 @@ fn draw_matchup_player_card(
                 draw_rune_orb(mut v, "ss", st_tex, "", 13.0, p.sub_style_id > 0, ui.Color.clear())
             }
             v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.row("w1", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("w1", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     v.text("cn", truncate_chars(p.champion_name, 11), st_cap_text(mut v, font_ui_semi(14.0), hud_ink()))
                     v.text("lv", "L${p.level}", st_cap_text(mut v, font_num(11.5), hud_ink_muted()))
                     if p.is_dead {
-                        draw_matchup_pill(mut v, "dd", "${p.respawn_timer.to_u64()}s", col_bad(), col_bad().with_alpha(0.24), 10.5)
+                        draw_matchup_pill(mut v, "dd", "${p.respawn_timer.to_u64()}s", col_bad(), col_bad().with_alpha(0.24), 10.0)
+                    } else {
+                        draw_dot(mut v, "al", col_ok(), 5.5)
                     }
                 }
                 if !p.summoner_name.is_empty() {
-                    v.text("sn", truncate_chars(p.summoner_name, 16), st_cap_text(mut v, font_ui(11.5), hud_ink_muted()))
+                    v.text("sn", truncate_chars(p.summoner_name, 16), st_cap_text(mut v, font_ui_obl(11.5), hud_ink_muted()))
                 }
             }
-            v.col("lk", ui.Box { w: .Fixed { pt: 108.0 }, h: .Hug, gap: 3.0, align: .End }) { mut v =>
-                v.row("lk1", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("kda", "${p.kills}/${p.deaths}/${p.assists}", st_cap_text(mut v, font_num(13.5), hud_ink()))
-                    v.text("kr", live_kda_str, st_cap_text(mut v, font_num(11.5), kda_ratio_color(live_kda_val, live_perfect)))
+            v.col("lk", ui.Box { w: .Fixed { pt: 112.0 }, h: .Hug, gap: 3.5, align: .End }) { mut v =>
+                v.row("lk1", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    v.text("k", "${p.kills}", st_cap_text(mut v, font_hud(13.0), hud_ink()))
+                    v.text("s1", "/", st_cap_text(mut v, font_ui(11.0), hud_ink_muted()))
+                    v.text("d", "${p.deaths}", st_cap_text(mut v, font_hud(13.0), col_bad()))
+                    v.text("s2", "/", st_cap_text(mut v, font_ui(11.0), hud_ink_muted()))
+                    v.text("a", "${p.assists}", st_cap_text(mut v, font_hud(13.0), hud_ink_soft()))
+                    v.text("kr", " $live_kda_lbl", st_cap_text(mut v, font_hud(10.5), kda_ratio_color(live_kda_val, live_perfect)))
                 }
                 let vs_txt = if p.ward_score >= 1.0 { " · ${p.ward_score.to_u64()}v" } else { "" }
-                v.text("lk2", "${p.creep_score}cs · ${format_f64_1(cspm)}$vs_txt", st_cap_text(mut v, font_num(11.0), hud_ink_muted()))
+                v.text("lk2", "${p.creep_score}cs · ${format_f64_1(cspm)}/m$vs_txt", st_cap_text(mut v, font_num(10.5), hud_ink_muted()))
+                draw_clean_bar(mut v, "csb", "mu_cs_${p.team}_${key}_${p.champion_name}", cs_ratio, cs_bar_col, 92.0, 3.5)
             }
-            v.col("its", ui.Box { w: .Fixed { pt: 162.0 }, h: .Hug, gap: 3.0, align: .End }) { mut v =>
+            v.col("its", ui.Box { w: .Fixed { pt: 154.0 }, h: .Hug, gap: 3.5, align: .End }) { mut v =>
                 v.row("ir", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
                     let ilim = if p.item_ids.len() < 6 { p.item_ids.len() } else { 6 }
                     for ii in 0..ilim {
                         let iid = p.item_ids[ii]
-                        draw_portrait_frame(mut v, "it_${ii}", tex_opt(texs, "item:$iid"), "I", 23.0, ui.Color.clear(), 4.0)
+                        draw_portrait_frame(mut v, "it_${ii}", tex_opt(texs, "item:$iid"), "I", 22.0, ui.Color.clear(), 4.0)
                     }
                     if ilim == 0 {
-                        v.text("no_it", "—", st_cap_text(mut v, font_num(11.5), hud_ink_muted()))
+                        v.text("no_it", "—", st_cap_text(mut v, font_num(12.0), hud_ink_muted()))
                     }
                 }
                 v.text("ig", if p.item_gold > 0 { format_gold(p.item_gold) } else { "~${format_gold(est_g)}" }, st_cap_text(mut v, font_num(11.0), col_gold_hi()))
             }
         }
 
-        // Bottom line: Rank + Recent 20G + Semantic Tags
-        v.row("bot", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+        // Bottom line: Rank + Ranked W/L (when losses exposed) + Recent WR/KDA + Premade Badge + Semantic Tags
+        v.row("bot", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 7.0, align: .Center }) { mut v =>
             match sc_opt {
                 .Some(sc) => {
                     let rc = rank_tier_color(sc.rank_tier)
-                    draw_matchup_pill(mut v, "rk", format_rank_badge(sc), rc, rc.with_alpha(0.18), 11.0)
-                    let tot_rk = sc.rank_wins + sc.rank_losses
-                    if tot_rk > 0 {
+                    draw_matchup_pill(mut v, "rk", format_rank_badge(sc), rc, rc.with_alpha(0.18), 10.5)
+                    if sc.rank_losses > 0 {
+                        let tot_rk = sc.rank_wins + sc.rank_losses
                         let rk_wr = sc.rank_wins.to_f64() / tot_rk.to_f64()
                         let rk_pct = (rk_wr * 100.0 + 0.5).to_u64()
-                        v.text("wl", "${sc.rank_wins}W${sc.rank_losses}L ${rk_pct}%", st_cap_text(mut v, font_num(10.5), wr_color(rk_wr)))
+                        v.text("wl", "${sc.rank_wins}W${sc.rank_losses}L ${rk_pct}%", st_cap_text(mut v, font_num(11.0), wr_color(rk_wr)))
+                    } else if sc.rank_wins > 0 {
+                        // Riot's LCU API hides losses for other players; avoid bogus "0L 100%".
+                        v.text("wl", "${sc.rank_wins}W", st_cap_text(mut v, font_num(10.5), hud_ink_muted()))
                     }
                     if sc.recent_games > 0 {
                         let r_wr = (sc.recent_win_rate * 100.0 + 0.5).to_u64()
                         let r_kda = if sc.recent_perfect_kda { "Perf".clone() } else { format_f64_2(sc.recent_kda) }
-                        v.text("rwr", "${r_wr}%", st_cap_text(mut v, font_num(11.5), wr_color(sc.recent_win_rate)))
+                        v.text("sep", "· L${sc.recent_games}", st_cap_text(mut v, font_num(10.5), hud_ink_muted()))
+                        v.text("rwr", "${r_wr}%", st_cap_text(mut v, font_num(11.0), wr_color(sc.recent_win_rate)))
                         v.text("rkd", "$r_kda", st_cap_text(mut v, font_num(11.0), kda_ratio_color(sc.recent_kda, sc.recent_perfect_kda)))
                     }
                     let pm_lbl = format_premade_badge(sc)
                     if !pm_lbl.is_empty() {
-                        let pm_col = premade_group_color(p.team, sc.premade_group_id)
                         let pm_txt = if sc.premade_games_together > 0 {
-                            "$pm_lbl · ${sc.premade_games_together}G"
+                            "$pm_lbl · ${sc.premade_games_together}g"
                         } else {
                             pm_lbl
                         }
-                        draw_matchup_pill(mut v, "pm", pm_txt, pm_col, pm_col.with_alpha(0.22), 10.5)
+                        draw_matchup_pill(mut v, "pm", pm_txt, pm_col, pm_col.with_alpha(0.24), 10.0)
                     }
                     v.col("sp_b", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
                     let tags = compute_player_tags(sc)
@@ -4712,34 +4859,57 @@ fn draw_matchup_overlay(s: AppState, texs: Map<str, TexEntry>, mut v: ui.View<Ms
     }
     let mins = if lg.game_time > 1.0 { lg.game_time / 60.0 } else { 1.0 }
     let gsum = compute_gold_diff(lg)
+    let tel = compute_hud_telemetry(lg)
     let blue_idxs = collect_sorted_team_indices(lg.players.view_of(), "ORDER")
     let red_idxs = collect_sorted_team_indices(lg.players.view_of(), "CHAOS")
     let blue_kills: u64 = 0
     let red_kills: u64 = 0
     let blue_cs: u64 = 0
     let red_cs: u64 = 0
+    let blue_gids: Vec<u64> = []
+    let blue_pcols: Vec<ui.Color> = []
+    let red_gids: Vec<u64> = []
+    let red_pcols: Vec<ui.Color> = []
+    let blue_scouts: Vec<PlayerScouting> = []
+    let red_scouts: Vec<PlayerScouting> = []
+
     for idx in blue_idxs {
         blue_kills += lg.players[idx].kills
         blue_cs += lg.players[idx].creep_score
+        if matchup_preview_player_scouting(s, lg.players[idx]) is .Some(sc) {
+            if sc.premade_size >= 2 && sc.premade_group_id > 0 {
+                blue_gids.push(sc.premade_group_id)
+                blue_pcols.push(premade_group_color("ORDER", sc.premade_group_id))
+            } else {
+                blue_gids.push(0u64)
+                blue_pcols.push(ui.Color.clear())
+            }
+            blue_scouts.push(sc)
+        } else {
+            blue_gids.push(0u64)
+            blue_pcols.push(ui.Color.clear())
+        }
     }
     for idx in red_idxs {
         red_kills += lg.players[idx].kills
         red_cs += lg.players[idx].creep_score
+        if matchup_preview_player_scouting(s, lg.players[idx]) is .Some(sc) {
+            if sc.premade_size >= 2 && sc.premade_group_id > 0 {
+                red_gids.push(sc.premade_group_id)
+                red_pcols.push(premade_group_color("CHAOS", sc.premade_group_id))
+            } else {
+                red_gids.push(0u64)
+                red_pcols.push(ui.Color.clear())
+            }
+            red_scouts.push(sc)
+        } else {
+            red_gids.push(0u64)
+            red_pcols.push(ui.Color.clear())
+        }
     }
+
     let blue_cspm = if blue_idxs.is_empty() { 0.0 } else { (blue_cs.to_f64() / blue_idxs.len().to_f64()) / mins }
     let red_cspm = if red_idxs.is_empty() { 0.0 } else { (red_cs.to_f64() / red_idxs.len().to_f64()) / mins }
-    let blue_scouts: Vec<PlayerScouting> = []
-    for idx in blue_idxs {
-        if matchup_preview_player_scouting(s, lg.players[idx]) is .Some(sc) {
-            blue_scouts.push(sc)
-        }
-    }
-    let red_scouts: Vec<PlayerScouting> = []
-    for idx in red_idxs {
-        if matchup_preview_player_scouting(s, lg.players[idx]) is .Some(sc) {
-            red_scouts.push(sc)
-        }
-    }
     let blue_premade = format_team_premade_summary(blue_scouts.view_of())
     let red_premade = format_team_premade_summary(red_scouts.view_of())
     let (blue_avg_tier, blue_avg_lbl) = compute_team_avg_rank(blue_scouts.view_of())
@@ -4762,46 +4932,92 @@ fn draw_matchup_overlay(s: AppState, texs: Map<str, TexEntry>, mut v: ui.View<Ms
     })
 
     let pair_rows = if blue_idxs.len() > red_idxs.len() { blue_idxs.len() } else { red_idxs.len() }
+    let row_h: f32 = 82.0
+    let row_gap: f32 = 6.0
+    let rail_w: f32 = 14.0
+    let mid_w: f32 = 90.0
+    let rail_h = if pair_rows > 0 {
+        pair_rows.to_f32() * row_h + (pair_rows - 1).to_f32() * row_gap
+    } else {
+        row_h
+    }
     let team_gd = gsum.est_diff_blue_minus_red
     let team_gd_col = if team_gd > 0 { col_blue() } else if team_gd < 0 { col_red() } else { hud_ink_muted() }
+    let gold_tot = gsum.blue_est_gold + gsum.red_est_gold
+    let gold_r = if gold_tot > 0 { gsum.blue_est_gold.to_f64() / gold_tot.to_f64() } else { 0.5 }
+    let kill_tot = blue_kills + red_kills
+    let kill_r = if kill_tot > 0 { blue_kills.to_f64() / kill_tot.to_f64() } else { 0.5 }
+    let anim = is_animated(s)
+    let has_blue_pm = !blue_premade.is_empty()
+    let has_red_pm = !red_premade.is_empty()
 
-    v.col("mu_ovl_root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 11.0, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
-        // Header bar
-        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 14.0, align: .Center }) { mut v =>
-            draw_dot(mut v, "bd", col_gold_hi(), 10.0)
-            v.text("ttl", "MATCHUP OVERLAY", st_cap_text(mut v, font_display(23.0), hud_ink()))
-            let mode_lbl = if is_demo {
-                "PREVIEW · DEMO"
-            } else if lg.game_mode.is_empty() {
-                "LIVE"
-            } else {
-                std.text.upper(lg.game_mode)
+    let drg_short = if tel.dragon_label == "ELDER" { "ELD" } else { tel.dragon_label }
+    let drg_dot = if tel.dragon_alive { col_ok() } else if tel.dragon_urgent { col_warn() } else { hud_ink_muted() }
+    let drg_txt = if tel.dragon_alive { drg_short } else { "$drg_short ${format_mmss(tel.dragon_secs)}" }
+    let bar_dot = if tel.baron_alive { col_ok() } else if tel.baron_urgent { col_warn() } else { hud_ink_muted() }
+    let bar_txt = if tel.baron_alive { "BAR" } else { "BAR ${format_mmss(tel.baron_secs)}" }
+
+    v.col("mu_ovl_root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        // Header bar with live scoreboard, team gold tug bar & objectives
+        v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 14.0, align: .Center }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_dot(mut v, "bd", col_gold_hi(), 9.0)
+                v.text("ttl", "MATCHUP", st_cap_text(mut v, font_display_black(22.0), hud_ink()))
+                let mode_lbl = if is_demo {
+                    "DEMO"
+                } else if lg.game_mode.is_empty() {
+                    "LIVE"
+                } else {
+                    std.text.upper(lg.game_mode)
+                }
+                draw_matchup_pill(
+                    mut v,
+                    "md",
+                    mode_lbl,
+                    if is_demo { col_warn() } else { col_ok() },
+                    if is_demo { col_warn().with_alpha(0.22) } else { col_ok().with_alpha(0.20) },
+                    10.5,
+                )
+                v.text("clk", format_mmss(lg.game_time.to_u64()), st_cap_text(mut v, font_hud(15.0), col_gold_hi()))
             }
-            draw_matchup_pill(
-                mut v,
-                "md",
-                mode_lbl,
-                if is_demo { col_warn() } else { col_ok() },
-                if is_demo { col_warn().with_alpha(0.22) } else { col_ok().with_alpha(0.20) },
-                11.5,
-            )
-            v.text("clk", format_mmss(lg.game_time.to_u64()), st_cap_text(mut v, font_num(16.5), hud_ink()))
-            v.row("sc_k", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.text("bk", "$blue_kills", st_cap_text(mut v, font_num(16.0), col_blue()))
-                v.text("vs", "vs", st_cap_text(mut v, font_ui(12.5), hud_ink_muted()))
-                v.text("rk", "$red_kills", st_cap_text(mut v, font_num(16.0), col_red()))
+
+            v.col("sp_l", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+
+            // Center Porofessor scoreboard: Kills tug + Team Gold tug
+            v.row("sb_ctr", ui.Box { w: .Hug, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
+                v.col("k_tug_grp", ui.Box { w: .Fixed { pt: 130.0 }, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.row("k_nums", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("bk", "$blue_kills", st_cap_text(mut v, font_hud(15.0), col_blue()))
+                        v.text("kl", "KILLS", st_cap_text(mut v, font_label_center(9.5), hud_ink_muted()))
+                        v.text("rk", "$red_kills", st_cap_text(mut v, font_hud(15.0), col_red()))
+                    }
+                    draw_tug_bar(mut v, "ktug", "mu_kill_tug", kill_r, 128.0, 4.5)
+                }
+                v.col("g_tug_grp", ui.Box { w: .Fixed { pt: 184.0 }, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.row("g_nums", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("bg", format_gold(gsum.blue_est_gold), st_cap_text(mut v, font_num(11.5), col_blue()))
+                        v.text("gd", "Δ ${format_signed_gold(team_gd)}", st_cap_text(mut v, font_hud(12.5), team_gd_col))
+                        v.text("rg", format_gold(gsum.red_est_gold), st_cap_text(mut v, font_num(11.5), col_red()))
+                    }
+                    draw_tug_bar(mut v, "gtug", "mu_gold_tug", gold_r, 182.0, 5.0)
+                }
             }
-            draw_matchup_pill(
-                mut v,
-                "gd_pill",
-                "Δ ${format_signed_gold(team_gd)}",
-                team_gd_col,
-                team_gd_col.with_alpha(0.20),
-                12.0,
-            )
-            v.text("gd_abs", "${format_gold(gsum.blue_est_gold)} vs ${format_gold(gsum.red_est_gold)} est", st_cap_text(mut v, font_num(12.5), hud_ink_soft()))
-            v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-            draw_matchup_pill(mut v, "hk", "Press ${s.matchup_hotkey.label()} to hide", hud_ink_soft(), ui.Color.srgb(255, 255, 255, 0.10), 12.0)
+
+            v.col("sp_r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+
+            if tel.has_objectives {
+                v.row("objs", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.row("drg", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        draw_dot(mut v, "dd", drg_dot, 6.0)
+                        v.text("dt", drg_txt, st_cap_text(mut v, font_hud(11.5), if tel.dragon_urgent && !tel.dragon_alive { col_warn() } else { hud_ink_soft() }))
+                    }
+                    v.row("bar", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        draw_dot(mut v, "bd", bar_dot, 6.0)
+                        v.text("bt", bar_txt, st_cap_text(mut v, font_hud(11.5), if tel.baron_urgent && !tel.baron_alive { col_warn() } else { hud_ink_soft() }))
+                    }
+                }
+            }
+            draw_matchup_pill(mut v, "hk", "${s.matchup_hotkey.short_label()} to hide", hud_ink_soft(), ui.Color.srgb(255, 255, 255, 0.10), 11.0)
         }
 
         // Compact lane head-to-head analytics strip (when matchup analytics are loaded)
@@ -4814,12 +5030,12 @@ fn draw_matchup_overlay(s: AppState, texs: Map<str, TexEntry>, mut v: ui.View<Ms
             })
             let my_nm = champ_name(s.catalog, s.selected_champ_id)
             let en_nm = champ_name(s.catalog, s.selected_enemy_id)
-            v.row("h2h", ui.Box { style: strip_st, w: .Fill, h: .Fixed { pt: 38.0 }, gap: 14.0, align: .Center }) { mut v =>
-                v.text("lbl", "LANE H2H", st_cap_text(mut v, font_label(11.0), col_gold_hi()))
-                v.text("pair", "$my_nm vs $en_nm", st_cap_text(mut v, font_ui_semi(14.0), hud_ink()))
-                v.text("wr", "${format_pct(mu.win_rate)} WR", st_cap_text(mut v, font_num(14.0), wr_color(mu.win_rate)))
+            v.row("h2h", ui.Box { style: strip_st, w: .Fill, h: .Fixed { pt: 34.0 }, gap: 14.0, align: .Center }) { mut v =>
+                v.text("lbl", "LANE H2H", st_cap_text(mut v, font_label(10.5), col_gold_hi()))
+                v.text("pair", "$my_nm vs $en_nm", st_cap_text(mut v, font_ui_semi(13.5), hud_ink()))
+                v.text("wr", "${format_pct(mu.win_rate)} WR", st_cap_text(mut v, font_num(13.5), wr_color(mu.win_rate)))
                 if !mu.verdict.is_empty() {
-                    draw_matchup_pill(mut v, "vd", mu.verdict, wr_color(mu.win_rate), wr_color(mu.win_rate).with_alpha(0.18), 11.5)
+                    draw_matchup_pill(mut v, "vd", mu.verdict, wr_color(mu.win_rate), wr_color(mu.win_rate).with_alpha(0.18), 11.0)
                 }
                 v.text("sk", "Solo ${mu.lane_solo_kill} vs ${mu.enemy_lane_solo_kill}", st_cap_text(mut v, font_num(12.5), hud_ink_soft()))
                 if mu.first_tower_secs > 0 {
@@ -4827,88 +5043,123 @@ fn draw_matchup_overlay(s: AppState, texs: Map<str, TexEntry>, mut v: ui.View<Ms
                 }
                 if !mu.insight.is_empty() {
                     v.col("sp_h", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                    v.text("ins", truncate_chars(mu.insight, 56), st_cap_text(mut v, font_ui(12.5), hud_ink_soft()))
+                    v.text("ins", truncate_chars(mu.insight, 56), st_cap_text(mut v, font_ui_obl(12.5), hud_ink_soft()))
                 }
             }
         }
 
-        // Side-by-side team header bar
-        v.row("team_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
-            v.row("bh", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                draw_dot(mut v, "bd_t", col_blue(), 9.0)
-                v.text("bt", "BLUE TEAM", st_cap_text(mut v, font_display(18.5), col_blue()))
+        // Side-by-side team header bar (aligned with vein rails + center lane column)
+        v.row("team_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }) { mut v =>
+            v.rect("bl_sp", ui.Box { w: .Fixed { pt: rail_w }, h: .Fixed { pt: 1.0 } })
+            v.row("bh", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                draw_dot(mut v, "bd_t", col_blue(), 8.5)
+                v.text("bt", "BLUE TEAM", st_cap_text(mut v, font_display_obl(18.0), col_blue()))
                 if !blue_avg_lbl.is_empty() {
                     let brc = rank_tier_color(blue_avg_tier)
                     draw_matchup_pill(mut v, "bav", "AVG $blue_avg_lbl", brc, brc.with_alpha(0.18), 10.5)
                 }
-                if !blue_premade.is_empty() {
+                if has_blue_pm {
                     let bpc = premade_group_color("ORDER", 1)
-                    draw_matchup_pill(mut v, "bpm", blue_premade, bpc, bpc.with_alpha(0.20), 10.5)
+                    draw_matchup_pill(mut v, "bpm", blue_premade, bpc, bpc.with_alpha(0.24), 10.5)
                 }
                 v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                v.text("bk", "$blue_kills K", st_cap_text(mut v, font_num(13.5), hud_ink_soft()))
-                v.text("bg", format_gold(gsum.blue_item_gold), st_cap_text(mut v, font_num(13.5), col_gold_hi()))
+                v.text("bk", "$blue_kills K", st_cap_text(mut v, font_num(13.0), hud_ink_soft()))
+                v.text("bg", format_gold(gsum.blue_item_gold), st_cap_text(mut v, font_num(13.0), col_gold_hi()))
                 v.text("bcs", "${format_f64_1(blue_cspm)} CS/m", st_cap_text(mut v, font_num(12.5), hud_ink_muted()))
             }
-            v.col("mid_h", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("mid_h", ui.Box { w: .Fixed { pt: mid_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.text("vs_l", "LANE / ΔG", st_cap_text(mut v, font_label_center(10.0), hud_ink_muted()))
             }
-            v.row("rh", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                draw_dot(mut v, "rd_t", col_red(), 9.0)
-                v.text("rt", "RED TEAM", st_cap_text(mut v, font_display(18.5), col_red()))
+            v.row("rh", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                draw_dot(mut v, "rd_t", col_red(), 8.5)
+                v.text("rt", "RED TEAM", st_cap_text(mut v, font_display_obl(18.0), col_red()))
                 if !red_avg_lbl.is_empty() {
                     let rrc = rank_tier_color(red_avg_tier)
                     draw_matchup_pill(mut v, "rav", "AVG $red_avg_lbl", rrc, rrc.with_alpha(0.18), 10.5)
                 }
-                if !red_premade.is_empty() {
+                if has_red_pm {
                     let rpc = premade_group_color("CHAOS", 1)
-                    draw_matchup_pill(mut v, "rpm", red_premade, rpc, rpc.with_alpha(0.20), 10.5)
+                    draw_matchup_pill(mut v, "rpm", red_premade, rpc, rpc.with_alpha(0.24), 10.5)
                 }
                 v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
-                v.text("rk", "$red_kills K", st_cap_text(mut v, font_num(13.5), hud_ink_soft()))
-                v.text("rg", format_gold(gsum.red_item_gold), st_cap_text(mut v, font_num(13.5), col_gold_hi()))
+                v.text("rk", "$red_kills K", st_cap_text(mut v, font_num(13.0), hud_ink_soft()))
+                v.text("rg", format_gold(gsum.red_item_gold), st_cap_text(mut v, font_num(13.0), col_gold_hi()))
                 v.text("rcs", "${format_f64_1(red_cspm)} CS/m", st_cap_text(mut v, font_num(12.5), hud_ink_muted()))
             }
+            v.rect("rd_sp", ui.Box { w: .Fixed { pt: rail_w }, h: .Fixed { pt: 1.0 } })
         }
 
-        // Side-by-side 5v5 lane matchup rows (paired horizontally by role)
-        v.col("pairs", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            for ri in 0..pair_rows {
-                let bp_opt: Option<LivePlayer> = if ri < blue_idxs.len() { .Some(lg.players[blue_idxs[ri]].clone()) } else { .None }
-                let rp_opt: Option<LivePlayer> = if ri < red_idxs.len() { .Some(lg.players[red_idxs[ri]].clone()) } else { .None }
-                let role_lbl = match bp_opt {
-                    .Some(bp) => short_pos_label(bp.position),
-                    .None => match rp_opt {
-                        .Some(rp) => short_pos_label(rp.position),
-                        .None => "—",
-                    },
-                }
-                let bg_est = match bp_opt {
-                    .Some(bp) => estimate_player_gold(bp, lg.game_time, lg.current_gold),
-                    .None => 0,
-                }
-                let rg_est = match rp_opt {
-                    .Some(rp) => estimate_player_gold(rp, lg.game_time, lg.current_gold),
-                    .None => 0,
-                }
-                let lane_gd = bg_est.to_i64() - rg_est.to_i64()
-                let lgd_col = if lane_gd > 0 { col_blue() } else if lane_gd < 0 { col_red() } else { hud_ink_muted() }
-
-                v.row("pr_${ri}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    draw_matchup_player_card(s, lg, texs, mut v, "bp", bp_opt, col_blue(), ovl_alpha, mins, ri % 2 == 1)
-                    v.col("mid", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 90.0 }, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
-                        let badge_st = v.style(ui.Style {
-                            bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)),
-                            corners: ui.CornerShape.Capsule,
-                            pad: ui.Insets.xy(10.0, 4.0),
-                        })
-                        v.row("rb", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-                            v.text("rl", role_lbl, st_cap_text(mut v, font_label_center(11.5), col_gold_hi()))
-                        }
-                        v.text("lgd", format_signed_gold(lane_gd), st_cap_text(mut v, font_num_center(11.0), lgd_col))
+        // Side-by-side 5v5 lane matchup body with symmetric animated premade vein rails
+        v.row("pairs_wrap", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Start }) { mut v =>
+            if has_blue_pm {
+                draw_duo_vein_rail_ex(mut v, "mu_b_rail", rail_w, rail_h, row_h, row_gap, blue_gids.view_of(), blue_pcols.view_of(), anim, false)
+            } else {
+                v.rect("mu_b_sp", ui.Box { w: .Fixed { pt: rail_w }, h: .Fixed { pt: rail_h } })
+            }
+            v.col("pairs", ui.Box { w: .Fill, h: .Hug, gap: row_gap }) { mut v =>
+                for ri in 0..pair_rows {
+                    let bp_opt: Option<LivePlayer> = if ri < blue_idxs.len() { .Some(lg.players[blue_idxs[ri]].clone()) } else { .None }
+                    let rp_opt: Option<LivePlayer> = if ri < red_idxs.len() { .Some(lg.players[red_idxs[ri]].clone()) } else { .None }
+                    let role_lbl = match bp_opt {
+                        .Some(bp) => short_pos_label(bp.position),
+                        .None => match rp_opt {
+                            .Some(rp) => short_pos_label(rp.position),
+                            .None => "—",
+                        },
                     }
-                    draw_matchup_player_card(s, lg, texs, mut v, "rp", rp_opt, col_red(), ovl_alpha, mins, ri % 2 == 1)
+                    let bg_est = match bp_opt {
+                        .Some(bp) => estimate_player_gold(bp, lg.game_time, lg.current_gold),
+                        .None => 0,
+                    }
+                    let rg_est = match rp_opt {
+                        .Some(rp) => estimate_player_gold(rp, lg.game_time, lg.current_gold),
+                        .None => 0,
+                    }
+                    let b_cs = match bp_opt {
+                        .Some(bp) => bp.creep_score.to_i64(),
+                        .None => 0,
+                    }
+                    let r_cs = match rp_opt {
+                        .Some(rp) => rp.creep_score.to_i64(),
+                        .None => 0,
+                    }
+                    let lane_gd = bg_est.to_i64() - rg_est.to_i64()
+                    let lane_csd = b_cs - r_cs
+                    let lgd_col = if lane_gd > 0 { col_blue() } else if lane_gd < 0 { col_red() } else { hud_ink_muted() }
+                    let ltot = bg_est + rg_est
+                    let lr = if ltot > 0 { bg_est.to_f64() / ltot.to_f64() } else { 0.5 }
+                    let lcsd_col = if lane_csd > 0 { col_blue() } else if lane_csd < 0 { col_red() } else { hud_ink_muted() }
+
+                    v.row("pr_${ri}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        draw_matchup_player_card(s, lg, texs, mut v, "bp", bp_opt, col_blue(), ovl_alpha, mins, ri % 2 == 1, row_h)
+                        v.col("mid", ui.Box { w: .Fixed { pt: mid_w }, h: .Fixed { pt: row_h }, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                            let badge_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)),
+                                corners: ui.CornerShape.Capsule,
+                                pad: ui.Insets.xy(10.0, 3.5),
+                            })
+                            v.row("rb", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                                v.text("rl", role_lbl, st_cap_text(mut v, font_label_center(11.0), col_gold_hi()))
+                            }
+                            draw_matchup_pill(
+                                mut v,
+                                "lgd_p",
+                                format_signed_gold(lane_gd),
+                                lgd_col,
+                                lgd_col.with_alpha(0.20),
+                                10.5,
+                            )
+                            draw_tug_bar(mut v, "ltug", "mu_lane_tug_${ri}", lr, 66.0, 4.0)
+                            v.text("lcs", "${format_signed_i64(lane_csd)} cs", st_cap_text(mut v, font_num_center(10.0), lcsd_col))
+                        }
+                        draw_matchup_player_card(s, lg, texs, mut v, "rp", rp_opt, col_red(), ovl_alpha, mins, ri % 2 == 1, row_h)
+                    }
                 }
+            }
+            if has_red_pm {
+                draw_duo_vein_rail_ex(mut v, "mu_r_rail", rail_w, rail_h, row_h, row_gap, red_gids.view_of(), red_pcols.view_of(), anim, true)
+            } else {
+                v.rect("mu_r_sp", ui.Box { w: .Fixed { pt: rail_w }, h: .Fixed { pt: rail_h } })
             }
         }
     }
@@ -4934,7 +5185,7 @@ fn draw_overlays_page(s: AppState, mut v: ui.View<Msg>) {
                 let c_st = draw_card_style(mut v, 16.0, 14.0)
                 v.col("c_ctrl", ui.Box { style: c_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     v.text("t", "OVERLAY HUD STUDIO", sec_lbl)
-                    v.text("d", "Auto-shows ONLY when a League match starts. Shifts automatically to avoid overlapping Riot's in-game UI.", v.style(ui.Style { font: font_ui(12.5), color: .Some(col_ink_soft()) }))
+                    v.text("d", "Auto-shows ONLY when a League match starts. Shifts automatically to avoid overlapping Riot's in-game UI.", v.style(ui.Style { font: font_ui(13.0), color: .Some(col_ink_soft()) }))
                     draw_hairline_switch(mut v, "sw1", "Auto-Show In-Game HUD", s.show_hud, Msg.ToggleHud)
                     draw_hairline_switch(mut v, "sw2", "Click-Through Mode", s.hud_click_through, Msg.ToggleHudClickThrough)
                     draw_hairline_switch(mut v, "sw_av", "Auto-Avoid Game UI", s.hud_avoid_game_ui, Msg.ToggleHudAvoidGameUi)
@@ -4970,7 +5221,7 @@ fn draw_overlays_page(s: AppState, mut v: ui.View<Msg>) {
                         draw_seg_pill(mut v, "an_tr", "hud_an_ind", "TOP-R", s.hud_anchor == HudAnchor.TopRight, Msg.SetHudAnchor(HudAnchor.TopRight))
                         draw_seg_pill(mut v, "an_bl", "hud_an_ind", "BOT-L", s.hud_anchor == HudAnchor.BottomLeft, Msg.SetHudAnchor(HudAnchor.BottomLeft))
                     }
-                    v.text("pos_info", "Resolved Origin: (${sx.to_u64()}, ${sy.to_u64()})", st_cap_text(mut v, font_num(11.0), col_ink_muted()))
+                    v.text("pos_info", "Resolved Origin: (${sx.to_u64()}, ${sy.to_u64()})", st_cap_text(mut v, font_kbd(11.0), col_ink_muted()))
                 }
 
                 v.col("c_mod", ui.Box { style: c_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
@@ -4998,7 +5249,7 @@ fn draw_overlays_page(s: AppState, mut v: ui.View<Msg>) {
                     } else if s.matchup_hotkey_registered {
                         "ACTIVE · ${s.matchup_hotkey.label()}"
                     } else if s.matchup_hotkey_ingame_only {
-                        "ARMED IN-GAME"
+                        "ON (IN-GAME)"
                     } else {
                         "READY"
                     }
@@ -5030,9 +5281,38 @@ fn draw_overlays_page(s: AppState, mut v: ui.View<Msg>) {
                         draw_seg_pill(mut v, "mp_e", "mp_ind", "ECO", s.motion_pref == ui.MotionPref.Instant, Msg.SetMotionPref(ui.MotionPref.Instant))
                     }
                 }
+
+                v.col("c_type", ui.Box { style: c_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.row("th", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("tl", "TYPOGRAPHY · NATIVE", sec_lbl)
+                        v.col("tsp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                        v.text("to", "Segoe UI · Cascadia Mono", st_cap_text(mut v, font_ui(11.0), col_gold_hi()))
+                    }
+                    let sw_st = v.style(ui.Style { bg: .Some(col_elev()), corners: ui.CornerShape.Squircle, radius: 9.0, pad: ui.Insets.xy(10.0, 8.0) })
+                    v.row("sw_r1", ui.Box { style: sw_st, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("a", "DISPLAY", st_cap_text(mut v, font_display_black(17.0), col_ink()))
+                        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                        v.text("m", "Segoe UI · Bold · Hinted", st_cap_text(mut v, font_kbd(10.0), col_ink_muted()))
+                    }
+                    v.row("sw_r2", ui.Box { style: sw_st, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("a", "52.4% · +650g", st_cap_text(mut v, font_hud(14.0), col_ok()))
+                        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                        v.text("m", "HUD · Bold · Integer px", st_cap_text(mut v, font_kbd(10.0), col_ink_muted()))
+                    }
+                    v.row("sw_r3", ui.Box { style: sw_st, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("a", "Ctrl+K · 16.24", st_cap_text(mut v, font_kbd(12.0), col_gold_hi()))
+                        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                        v.text("m", "Cascadia Mono · SemiBold", st_cap_text(mut v, font_kbd(10.0), col_ink_muted()))
+                    }
+                    v.row("sw_r4", ui.Box { style: sw_st, w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text("a", "Crisp UI Prose", st_cap_text(mut v, font_ui_semi(13.0), col_ink_soft()))
+                        v.col("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }) { mut _v => () }
+                        draw_sharp_tag(mut v, "pl", "NATIVE", col_gold_hi(), col_gold().with_alpha(0.16), ui.Color.clear())
+                    }
+                }
             }
             v.row("ovl_sb_pos", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End }) { mut v =>
-                draw_scrollbar_rail(mut v, "ovl_sb", s.scroll_ovl, 760.0, sh - 36.0)
+                draw_scrollbar_rail(mut v, "ovl_sb", s.scroll_ovl, 980.0, sh - 36.0)
             }
         }
 
@@ -5040,7 +5320,7 @@ fn draw_overlays_page(s: AppState, mut v: ui.View<Msg>) {
         let (sw, _) = stage_dims(mut v)
         let pv_w = if sw > 412.0 { sw - 412.0 } else { 724.0 }
         let pv_h = if sh > 36.0 { sh - 36.0 } else { 752.0 }
-        let stage_st = v.style(ui.Style { bg: .Some(col_chrome()), corners: ui.CornerShape.Squircle, radius: 12.0, clip_children: true })
+        let stage_st = v.style(ui.Style { bg: .Some(col_chrome()), corners: ui.CornerShape.Squircle, radius: 14.0, clip_children: true })
         let pad_left = clamp01_f32(sx / s.screen_bounds.width.to_f32()) * pv_w
         let pad_top = clamp01_f32(sy / s.screen_bounds.height.to_f32()) * pv_h
         let max_l = if pv_w > 504.0 { pv_w - 504.0 } else { 0.0 }
@@ -5071,7 +5351,7 @@ fn draw_command_palette(s: AppState, mut v: ui.View<Msg>) {
         border_w: 1.0,
         border: .Some(col_line_hi()),
         corners: ui.CornerShape.Squircle,
-        radius: 12.0,
+        radius: 16.0,
         shadow_blur: 32.0,
         shadow_dy: 12.0,
         shadow_alpha: 0.65,
@@ -5082,10 +5362,10 @@ fn draw_command_palette(s: AppState, mut v: ui.View<Msg>) {
         border_w: 1.0,
         border: .Some(col_line_crimson()),
         corners: ui.CornerShape.Squircle,
-        radius: 7.0,
+        radius: 10.0,
         pad: ui.Insets.xy(12.0, 8.0),
         color: .Some(col_ink()),
-        font: font_ui(13.5),
+        font: font_ui(14.0),
     })
 
     v.col("pal_bg", ui.Box { style: backdrop_st, w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 0.0, top: 88.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
@@ -5114,8 +5394,8 @@ fn draw_command_palette(s: AppState, mut v: ui.View<Msg>) {
                             v.on_click(Msg.SelectChamp(c.id))
                             draw_portrait_frame(mut v, "im", champ_tex(s, s.main_textures, c.id), champ_initials(c.name), 30.0, ui.Color.clear(), 6.0)
                             v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                v.text("n", c.name, st_cap_text(mut v, font_ui_semi(13.0), col_ink()))
-                                v.text("t", c.title, st_cap_text(mut v, font_ui(11.5), col_ink_muted()))
+                                v.text("n", c.name, st_cap_text(mut v, font_ui_bold(13.0), col_ink()))
+                                v.text("t", c.title, st_cap_text(mut v, font_ui_obl(12.0), col_ink_muted()))
                             }
                             draw_small_action_pill(mut v, "vs", "VS", col_bad(), col_bad().with_alpha(0.16), Msg.SelectEnemy(c.id))
                         }

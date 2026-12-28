@@ -63,15 +63,9 @@ foreach ($pngName in @("lolalolxd-icon.png", "rift-standby-atmosphere.png", "obs
         Copy-Item -Path $srcPng -Destination (Join-Path $assetsDest $pngName) -Force
     }
 }
-$fontsSrc = Join-Path $repoRoot "assets\fonts"
 $fontsDest = Join-Path $assetsDest "fonts"
-if (Test-Path $fontsSrc) {
-    if (-not (Test-Path $fontsDest)) {
-        New-Item -ItemType Directory -Path $fontsDest -Force | Out-Null
-    }
-    Get-ChildItem -Path $fontsSrc -Filter "*.ttf" | ForEach-Object {
-        Copy-Item -Path $_.FullName -Destination (Join-Path $fontsDest $_.Name) -Force
-    }
+if (Test-Path $fontsDest) {
+    Remove-Item -Path $fontsDest -Recurse -Force -ErrorAction SilentlyContinue
 }
 Copy-Item -Path $uninstSrc -Destination $uninstDest -Force
 Write-Output "[install] Installed files to $installDir"

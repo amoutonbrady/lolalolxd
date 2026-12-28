@@ -1,6 +1,6 @@
 Package {
     name: "lolalolxd"
-    version: "0.5.2"
+    version: "0.5.3"
     entry: "lolalolxd.main"
     deps: [
         Dep {
@@ -20,6 +20,10 @@ Package {
         }
         Dep {
             name: "math"
+            source: .Blood
+        }
+        Dep {
+            name: "motion"
             source: .Blood
         }
     ]

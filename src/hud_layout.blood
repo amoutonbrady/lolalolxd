@@ -128,18 +128,23 @@ pub fn resolve_safe_hud_origin(
     (f32_clamp(safe_x, 8.0, max_x), f32_clamp(safe_y, 8.0, max_y), true)
 }
 
-pub fn resolve_matchup_overlay_rect(screen_w: f32, screen_h: f32) -> UiRect {
+pub fn resolve_matchup_overlay_rect_for(screen_w: f32, screen_h: f32, has_h2h: bool) -> UiRect {
     let sw = if screen_w > 0.0 { screen_w } else { 1920.0 }
     let sh = if screen_h > 0.0 { screen_h } else { 1080.0 }
     let max_w = f32_max(320.0, sw - 48.0)
     let max_h = f32_max(240.0, sh - 64.0)
     let min_w = f32_min(1040.0, max_w)
-    let min_h = f32_min(620.0, max_h)
-    let w = f32_clamp(1480.0, min_w, max_w)
-    let h = f32_clamp(820.0, min_h, max_h)
+    let desired_h: f32 = if has_h2h { 596.0 } else { 554.0 }
+    let min_h = f32_min(520.0, max_h)
+    let w = f32_clamp(1420.0, min_w, max_w)
+    let h = f32_clamp(desired_h, min_h, max_h)
     let x = f32_max(8.0, (sw - w) * 0.5)
     let y = f32_max(8.0, (sh - h) * 0.46)
     UiRect { x: x, y: y, w: w, h: h }
+}
+
+pub fn resolve_matchup_overlay_rect(screen_w: f32, screen_h: f32) -> UiRect {
+    resolve_matchup_overlay_rect_for(screen_w, screen_h, true)
 }
 
 fn parse_screen_bounds_text(text: str) -> Option<ScreenBounds> {

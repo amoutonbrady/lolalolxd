@@ -14,6 +14,7 @@ pub enum ApiReq {
     FetchLiveScouting { creds: LcuCredentials },
     ExportRunes { creds_hint: Option<LcuCredentials>, page_name: str, build: RuneBuild, export_key: str, force: bool, last_exported_key: str },
     ExportSpells { creds_hint: Option<LcuCredentials>, spell1_id: u64, spell2_id: u64, export_key: str, force: bool, last_exported_key: str },
+    ExportItemSet { creds_hint: Option<LcuCredentials>, title: str, champ_id: u64, plan: FullBuildPlan, export_key: str, force: bool, last_exported_key: str },
     CheckUpdate,
     ApplyUpdate,
     DetectScreenBounds,
@@ -44,6 +45,7 @@ pub enum WorkerEvent {
     LiveScoutingReady { game_id: u64, players: Vec<PlayerScouting> },
     RuneExportDone { ok: bool, message: str, export_key: str },
     SpellExportDone { ok: bool, message: str, export_key: str },
+    ItemSetExportDone { ok: bool, message: str, export_key: str },
     UpdateChecked { outcome_status: str, available: Option<UpdateManifest> },
     UpdateApplied { ok: bool, updated: bool, message: str },
     ImageReady { tex_key: str, img: DecodedImage },
@@ -249,6 +251,35 @@ pub fn run_api_worker(
                     send_event(
                         res_sink,
                         WorkerEvent.SpellExportDone {
+                            ok: res.ok,
+                            message: res.message,
+                            export_key: if res.ok { export_key } else { "" },
+                        },
+                    )
+                },
+                ApiReq.ExportItemSet { creds_hint, title, champ_id, plan, export_key, force, last_exported_key } => {
+                    if !force && (export_key.is_empty() || export_key == last_exported_key) {
+                        continue
+                    }
+                    let creds_opt: Option<LcuCredentials> = match creds_hint {
+                        .Some(c) => .Some(c),
+                        .None => discover_lcu_mode(.None, true),
+                    }
+                    let .Some(creds) = creds_opt else {
+                        send_event(
+                            res_sink,
+                            WorkerEvent.ItemSetExportDone {
+                                ok: false,
+                                message: "League Client offline. Start it to export item sets.",
+                                export_key: "",
+                            },
+                        )
+                        continue
+                    }
+                    let res = export_item_set(creds, title, champ_id, plan)
+                    send_event(
+                        res_sink,
+                        WorkerEvent.ItemSetExportDone {
                             ok: res.ok,
                             message: res.message,
                             export_key: if res.ok { export_key } else { "" },

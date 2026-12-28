@@ -388,7 +388,7 @@ pub fn draw_3d_blood_relic<M>(
 ) {
     let ruby = ui.Color.srgb(217, 30, 42, 1.0)
     let gold = ui.Color.srgb(212, 174, 96, 1.0)
-    let smooth_surge = v.spring("relic_surge_$key", clamp01_f32(surge), ui.motion.SETTLE)
+    let smooth_surge = v.spring("relic_surge_$key", clamp01_f32(surge), motion.SETTLE)
     if animated {
         v.canvas(key, ui.Size { w: size, h: size }) { mut c, t =>
             let sec = (t.seconds() % 1000.0).to_f32()
@@ -579,7 +579,7 @@ fn paint_vein(
 }
 
 // Living SVG-style GPU vascular blood-vein rail linking duo/premade teammates.
-pub fn draw_duo_vein_rail<M>(
+pub fn draw_duo_vein_rail_ex<M>(
     mut v: ui.View<M>,
     key: str,
     w: f32,
@@ -589,6 +589,7 @@ pub fn draw_duo_vein_rail<M>(
     row_gids: [u64],
     row_cols: [ui.Color],
     animated: bool,
+    mirror: bool,
 ) {
     let pitch = row_h + row_gap
     let n = row_gids.len()
@@ -614,8 +615,13 @@ pub fn draw_duo_vein_rail<M>(
             let base = col.with_alpha(0.55)
             let hi = col.with_alpha(0.98)
             let hot = ui.Color.srgb(255, 224, 232, 0.92)
-            let x_anchor = w
-            let x_spine = (w - 6.0 - lane_idx.to_f32() * 5.0).max(3.0)
+            let offset = 6.0 + lane_idx.to_f32() * 5.0
+            let x_anchor = if mirror { 0.0 } else { w }
+            let x_spine = if mirror {
+                offset.min((w - 3.0).max(0.0))
+            } else {
+                (w - offset).max(3.0)
+            }
             let period_a = 1_350_000_000u64 + lane_idx * 280_000_000u64
             let period_b = 2_050_000_000u64 + lane_idx * 320_000_000u64
 
@@ -660,16 +666,18 @@ pub fn draw_duo_vein_rail<M>(
             }
 
             // Crisp glowing anchor nodes tapping straight into each partner's row edge
+            let outer_dx: f32 = if mirror { 2.0 } else { -2.0 }
+            let inner_dx: f32 = if mirror { 1.5 } else { -1.5 }
             for m in 0..members.len() {
                 let r = members[m]
                 let yr = r.to_f32() * pitch + row_h * 0.5
                 c.line(
-                    ui.canvas.Pt { x: x_anchor - 2.0, y: yr },
+                    ui.canvas.Pt { x: x_anchor + outer_dx, y: yr },
                     ui.canvas.Pt { x: x_anchor, y: yr },
                     ui.canvas.StrokeStyle { width: 7.0, ink: col.with_alpha(0.35), caps: ui.CAP_ROUND },
                 )
                 c.line(
-                    ui.canvas.Pt { x: x_anchor - 1.5, y: yr },
+                    ui.canvas.Pt { x: x_anchor + inner_dx, y: yr },
                     ui.canvas.Pt { x: x_anchor, y: yr },
                     ui.canvas.StrokeStyle { width: 3.6, ink: hi, caps: ui.CAP_ROUND },
                 )
@@ -678,6 +686,20 @@ pub fn draw_duo_vein_rail<M>(
         }
     }
     v.decorative()
+}
+
+pub fn draw_duo_vein_rail<M>(
+    mut v: ui.View<M>,
+    key: str,
+    w: f32,
+    h: f32,
+    row_h: f32,
+    row_gap: f32,
+    row_gids: [u64],
+    row_cols: [ui.Color],
+    animated: bool,
+) {
+    draw_duo_vein_rail_ex(mut v, key, w, h, row_h, row_gap, row_gids, row_cols, animated, false)
 }
 
 // Living SVG-style GPU vascular rune conduits with exact orb center coordinates.
@@ -718,7 +740,7 @@ pub fn draw_hatch_bar<M>(
     h: f32,
 ) {
     let target = clamp01_f32(ratio_0_to_1.to_f32())
-    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let anim = v.spring(spring_name, target, motion.SETTLE)
     let track = ui.Color.srgb(237, 230, 223, 0.08)
     let dark_stripe = ui.Color.srgb(9, 7, 8, 0.45)
 
@@ -768,7 +790,7 @@ pub fn draw_tug_hatch_bar<M>(
     h: f32,
 ) {
     let target = clamp01_f32(ratio_0_to_1.to_f32())
-    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let anim = v.spring(spring_name, target, motion.SETTLE)
     let left_col = ui.Color.srgb(56, 201, 143, 0.92)
     let right_col = ui.Color.srgb(239, 84, 94, 0.55)
     let dark_stripe = ui.Color.srgb(9, 7, 8, 0.38)
@@ -845,7 +867,7 @@ pub fn draw_objective_ring<M>(
         }
         v.col("lbls", ui.Box { w: .Fill, h: .Fill, gap: 1.0, align: .Center, justify: .Center }) { mut v =>
             v.text("nm", std.text.upper(name), v.style(ui.Style { font: font_label_center(10.0), color: .Some(col_ink_soft()) }))
-            v.text("tm", timer_txt, v.style(ui.Style { font: font_display_center(13.5), color: .Some(ring_col) }))
+            v.text("tm", timer_txt, v.style(ui.Style { font: font_hud_center(14.0), color: .Some(ring_col) }))
         }
     }
 }
@@ -861,7 +883,7 @@ pub fn draw_team_kill_bar<M>(
 ) {
     let total = blue_kills + red_kills
     let target: f32 = if total > 0 { blue_kills.to_f32() / total.to_f32() } else { 0.5 }
-    let anim = v.spring("live_kill_tug", clamp01_f32(target), ui.motion.SETTLE)
+    let anim = v.spring("live_kill_tug", clamp01_f32(target), motion.SETTLE)
     let blue_col = ui.Color.srgb(90, 169, 230, 0.92)
     let red_col = ui.Color.srgb(229, 90, 100, 0.85)
     let dark_stripe = ui.Color.srgb(9, 7, 8, 0.36)
@@ -996,7 +1018,7 @@ pub fn draw_nav_icon<M>(mut v: ui.View<M>, key: str, kind: u8, col: ui.Color) {
 // Crisp radial win-rate gauge (NO colliding 3D crystal behind text).
 pub fn draw_matchup_wr_gauge<M>(mut v: ui.View<M>, key: str, size: f32, win_rate: f64) {
     let wr_f = clamp01_f32(win_rate.to_f32())
-    let anim = v.spring("mu_gauge_wr", wr_f, ui.motion.SETTLE)
+    let anim = v.spring("mu_gauge_wr", wr_f, motion.SETTLE)
     let accent = if wr_f >= 0.525 {
         ui.Color.srgb(61, 214, 152, 1.0)
     } else if wr_f >= 0.50 {
@@ -1042,7 +1064,7 @@ pub fn draw_clean_bar<M>(
     h: f32,
 ) {
     let target = clamp01_f32(ratio_0_to_1.to_f32())
-    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let anim = v.spring(spring_name, target, motion.SETTLE)
     let track = ui.Color.srgb(255, 255, 255, 0.08)
 
     v.canvas_static(key, ui.Size { w: w, h: h }) { mut c =>
@@ -1075,7 +1097,7 @@ pub fn draw_tug_bar<M>(
     h: f32,
 ) {
     let target = clamp01_f32(ratio_0_to_1.to_f32())
-    let anim = v.spring(spring_name, target, ui.motion.SETTLE)
+    let anim = v.spring(spring_name, target, motion.SETTLE)
     let left_col = ui.Color.srgb(61, 214, 152, 0.92)
     let right_col = ui.Color.srgb(242, 95, 104, 0.52)
 

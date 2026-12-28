@@ -34,7 +34,7 @@ Built natively with Blood first-party packages (`ui`, `ui.app`, `image`, `math`)
 
 - **Pure Blood Real-Time 3D & Motion**: Rotating 3D octahedron relic with counter-rotating gyroscopic rings, a 3D matchup duel arena inside the Win Rate arc gauge, animated Bezier rune conduits, and spring-physics transitions.
 - **Translucent Overlay HUD (`WinId.Hud`)**: Separate click-through DirectComposition window with configurable opacity, anchor position, live KP%, recall readiness, CS/level diff, and objective alerts — zero DirectX hooks.
-- **Live Artwork & Typography**: Pure-Blood JPEG/PNG decoding for Riot Champion splash art, portraits, items, spells, runes, and bundled OFL fonts (`Inter`, `Barlow Condensed`, `JetBrains Mono`).
+- **Live Artwork & Typography**: Pure-Blood JPEG/PNG decoding for Riot Champion splash art, portraits, items, spells, runes, and native Windows **Segoe UI** / **Cascadia Mono** typography with integer pixel sizing for sharp DirectWrite rendering.
 - **Instant `Ctrl+K` Command Palette**: Fuzzy champion search in a native overlay modal.
 - **Non-Blocking Dual-Worker Architecture**: Background OS threads handle Data Dragon, OP.GG, and LCU polling plus image decoding so tab switches and 3D motion never stutter.
 - **Safe LCU & Live Client Data Integration**: Read-only League Client (`127.0.0.1`) discovery, editable `"Blood:"` rune page export, and public objective timers via Live Client Data (`127.0.0.1:2999`).

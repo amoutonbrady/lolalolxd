@@ -689,3 +689,58 @@ test "export_summoner_spells rejects zero spell ids" {
         assert !res.ok
     }
 }
+
+test "build_item_set_json and merge_item_sets_json" {
+    let plan = FullBuildPlan {
+        starter_ids: [1056, 2003],
+        boots_id: 3020,
+        core_ids: [6655, 4645, 3089],
+        late_ids: [3157, 3135],
+    }
+    let item_set = build_item_set_json("Blood: Ahri Mid", 103, plan)
+    assert item_set.contains("\"uid\":\"blood-auto-item-set\"")
+    assert item_set.contains("\"priority\":true")
+    assert item_set.contains("\"associatedChampions\":[103]")
+    assert item_set.contains("\"Starter Items\"")
+    assert item_set.contains("\"id\":\"2003\",\"count\":2")
+    assert item_set.contains("\"Boots\"")
+    assert item_set.contains("\"Core Build\"")
+    assert item_set.contains("\"Late / Situational\"")
+
+    let existing = "{\"accountId\":999,\"itemSets\":[{\"title\":\"My Custom Set\",\"uid\":\"user-1\",\"blocks\":[]},{\"title\":\"Blood: Old\",\"uid\":\"old\",\"blocks\":[]},{\"title\":\"Other\",\"uid\":\"blood-auto-item-set\",\"blocks\":[]}]}"
+    let merged = merge_item_sets_json(existing, item_set)
+    assert merged.contains("\"accountId\":999")
+    assert merged.contains("\"My Custom Set\"")
+    assert merged.contains("\"Blood: Ahri Mid\"")
+    assert !merged.contains("\"Blood: Old\"")
+    assert !merged.contains("\"Other\"")
+
+    let key = make_item_set_export_key(103, Role.Mid, RankTier.EmeraldPlus, plan)
+    assert key.starts_with("103|mid|emerald_plus|items|b:3020")
+}
+
+test "export_item_set updates LCU item sets and rejects empty plan" {
+    let creds = sample_creds()
+    let empty_routes: Vec<MockRoute> = []
+    provide { MockTransport(empty_routes) } {
+        let res = export_item_set(creds.clone(), "Blood: Ahri Mid", 103, FullBuildPlan {})
+        assert !res.ok
+    }
+
+    let routes: Vec<MockRoute> = [
+        MockRoute.get("/lol-summoner/v1/current-summoner", 200, "{\"summonerId\":424242}"),
+        MockRoute.get("/lol-item-sets/v1/item-sets/424242/sets", 200, "{\"accountId\":424242,\"itemSets\":[{\"title\":\"Keep Me\",\"uid\":\"u1\",\"blocks\":[]}]}"),
+        MockRoute.exact(HttpMethod.Put, "https://127.0.0.1:54321/lol-item-sets/v1/item-sets/424242/sets", 200, "{}"),
+    ]
+    let plan = FullBuildPlan {
+        starter_ids: [1056, 2003],
+        boots_id: 3020,
+        core_ids: [6655, 4645],
+        late_ids: [3089],
+    }
+    provide { MockTransport(routes) } {
+        let res = export_item_set(creds, "Blood: Ahri Mid", 103, plan)
+        assert res.ok
+        assert res.exported_id == 103
+    }
+}

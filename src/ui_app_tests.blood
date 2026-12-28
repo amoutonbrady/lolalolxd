@@ -352,12 +352,12 @@ test "hud_window_size adapts tightly to visible sections" {
             ObjectiveTimer { name: "Baron", alive: true },
         ],
     })
-    // 0 unspent skill points -> compact height 86.0 (48 bar + 38 items)
+    // 0 unspent skill points -> compact height 64.0 (34 bar + 30 items), tight width 356.0
     let (w1, h1) = hud_window_size(s)
-    assert w1 == 488.0
-    assert h1 == 86.0
+    assert w1 == 356.0
+    assert h1 == 64.0
 
-    // 1 unspent skill point -> expands to 124.0 (+38 level-up strip)
+    // 1 unspent skill point -> expands to 94.0 (+30 level-up strip)
     let lg2 = LiveGameState {
         connected: true,
         game_time: 1141.0,
@@ -372,19 +372,19 @@ test "hud_window_size adapts tightly to visible sections" {
     }
     s.live_game = .Some(lg2)
     let (_, h2) = hud_window_size(s)
-    assert h2 == 124.0
+    assert h2 == 94.0
 
-    // Hiding pace, objectives, and items leaves header + level-up (86.0)
+    // Hiding pace, objectives, and items leaves header + level-up (64.0)
     s.hud_show_pace = false
     s.hud_show_objectives = false
     s.hud_show_items = false
     let (_, h3) = hud_window_size(s)
-    assert h3 == 86.0
+    assert h3 == 64.0
 
-    // No unspent points and no items leaves ultra-compact single bar (48.0)
+    // No unspent points and no items leaves ultra-compact single bar (34.0)
     s.hud_show_level_up = false
     let (_, h4) = hud_window_size(s)
-    assert h4 == 48.0
+    assert h4 == 34.0
 }
 
 test "reset_hud_window_resources clears cached HUD handles and images" {

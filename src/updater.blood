@@ -5,7 +5,7 @@ namespace lolalolxd
 // std.crypto.sha256, checks the PE MZ header, and performs atomic .old rename
 // replacement with rollback safety.
 
-pub const APP_VERSION: str = "0.5.2"
+pub const APP_VERSION: str = "0.5.3"
 pub const APP_NAME: str = "lolalolxd"
 pub const APP_ID: str = "lolalolxd"
 pub const DEFAULT_UPDATE_FEED_URL: str = "https://api.github.com/repos/amoutonbrady/lolalolxd/releases/latest"

@@ -663,6 +663,207 @@ pub fn make_spell_export_key(champ_id: u64, role: Role, spell1_id: u64, spell2_i
     "$champ_id|${role.api_slug()}|spells|$spell1_id,$spell2_id"
 }
 
+// --- 3c. Auto Item Set Export ---
+
+pub fn fetch_summoner_id(creds: LcuCredentials) -> Option<u64> needs { HttpTransport } {
+    let resp = try { lcu_request(creds, HttpMethod.Get, "/lol-summoner/v1/current-summoner", "")? } catch {
+        HttpError { .. } => { return .None },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(resp.body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let id = try { cur.u64_or("summonerId", 0)? } catch { std.json.Bad { .. } => 0 }
+    if id > 0 { .Some(id) } else { .None }
+}
+
+fn write_item_block(mut w: std.json.Writer, title: str, item_ids: [u64], include_potion_for_starter: bool) {
+    let valid: Vec<u64> = []
+    for id in item_ids {
+        if id > 0 && !valid.contains(id) {
+            valid.push(id)
+        }
+    }
+    if valid.is_empty() {
+        return
+    }
+    w.begin_object()
+    w.field_str("type", title)
+    w.key("items")
+    w.begin_array()
+    for id in valid {
+        w.begin_object()
+        w.field_str("id", "$id")
+        w.field_u64("count", if include_potion_for_starter && id == 2003 { 2 } else { 1 })
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn build_item_set_json(title: str, champ_id: u64, plan: FullBuildPlan) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("title", title)
+    w.field_str("type", "custom")
+    w.field_str("map", "SR")
+    w.field_str("mode", "CLASSIC")
+    w.field_bool("priority", true)
+    w.field_u64("sortrank", 0)
+    w.field_str("uid", "blood-auto-item-set")
+    w.key("associatedChampions")
+    w.begin_array()
+    if champ_id > 0 {
+        w.u64(champ_id)
+    }
+    w.end_array()
+    w.key("associatedMaps")
+    w.begin_array()
+    w.u64(11)
+    w.end_array()
+    w.key("blocks")
+    w.begin_array()
+    if !plan.starter_ids.is_empty() {
+        write_item_block(mut w, "Starter Items", plan.starter_ids.view_of(), true)
+    }
+    if plan.boots_id > 0 {
+        let boots_vec: Vec<u64> = [plan.boots_id]
+        write_item_block(mut w, "Boots", boots_vec.view_of(), false)
+    }
+    if !plan.core_ids.is_empty() {
+        write_item_block(mut w, "Core Build", plan.core_ids.view_of(), false)
+    }
+    if !plan.late_ids.is_empty() {
+        write_item_block(mut w, "Late / Situational", plan.late_ids.view_of(), false)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn is_blood_item_set(cur: std.json.Cursor) -> bool {
+    let uid = try { cur.str_or("uid", "")? } catch { std.json.Bad { .. } => "" }
+    if uid == "blood-auto-item-set" {
+        return true
+    }
+    let title = try { cur.str_or("title", "")? } catch { std.json.Bad { .. } => "" }
+    title.starts_with("Blood:")
+}
+
+pub fn merge_item_sets_json(existing_json: str, new_set_json: str) -> str {
+    let account_id: u64 = 0
+    let kept_sets: Vec<str> = []
+    let trimmed = existing_json.trim()
+    if !trimmed.is_empty() {
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        account_id = try { cur.u64_or("accountId", 0)? } catch { std.json.Bad { .. } => 0 }
+        if try { cur.opt_field("itemSets")? } catch { std.json.Bad { .. } => .None } is .Some(arr_cur) {
+            let iter = arr_cur
+            loop {
+                let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => { break } }
+                let .Some(el) = elem_opt else { break }
+                if is_blood_item_set(el.clone()) {
+                    continue
+                }
+                let raw_res = try { el.raw()? } catch { std.json.Bad { .. } => { continue } }
+                let raw_str = try { std.text.from_utf8_slice(raw_res)? } catch { Malformed { .. } => { continue } }
+                if !raw_str.is_empty() {
+                    kept_sets.push(raw_str)
+                }
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if account_id > 0 {
+        w.field_u64("accountId", account_id)
+    }
+    w.key("itemSets")
+    w.begin_array()
+    let _ = try { w.raw(new_set_json)? } catch { std.json.Bad { .. } => () }
+    for s in kept_sets {
+        let _ = try { w.raw(s)? } catch { std.json.Bad { .. } => () }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn export_item_set(
+    creds: LcuCredentials,
+    title: str,
+    champ_id: u64,
+    plan: FullBuildPlan,
+) -> ExportResult needs { HttpTransport } {
+    if plan.starter_ids.is_empty() && plan.boots_id == 0 && plan.core_ids.is_empty() && plan.late_ids.is_empty() {
+        return ExportResult {
+            ok: false,
+            message: "No items available to export.",
+        }
+    }
+    let .Some(summoner_id) = fetch_summoner_id(creds.clone()) else {
+        return ExportResult {
+            ok: false,
+            message: "Could not read summoner ID from League Client.",
+        }
+    }
+    let path = "/lol-item-sets/v1/item-sets/$summoner_id/sets"
+    let existing = ""
+    let get_resp = try { lcu_request(creds.clone(), HttpMethod.Get, path, "")? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "Failed to fetch item sets: $message",
+            }
+        },
+    }
+    if get_resp.is_ok() {
+        existing = get_resp.body
+    }
+    let new_set = build_item_set_json(title, champ_id, plan)
+    let merged = merge_item_sets_json(existing, new_set)
+    let put_resp = try { lcu_request(creds, HttpMethod.Put, path, merged)? } catch {
+        HttpError { message, .. } => {
+            return ExportResult {
+                ok: false,
+                message: "Item set PUT failed: $message",
+            }
+        },
+    }
+    if put_resp.is_ok() {
+        ExportResult {
+            ok: true,
+            message: "Exported item set '$title'",
+            exported_id: champ_id,
+        }
+    } else {
+        ExportResult {
+            ok: false,
+            message: "Failed to export item set (HTTP ${put_resp.status})",
+        }
+    }
+}
+
+pub fn make_item_set_export_key(champ_id: u64, role: Role, tier: RankTier, plan: FullBuildPlan) -> str {
+    let key = "$champ_id|${role.api_slug()}|${tier.api_slug()}|items|b:${plan.boots_id}"
+    for id in plan.starter_ids {
+        key.push(",s:")
+        std.text.push_u64(mut key, id)
+    }
+    for id in plan.core_ids {
+        key.push(",c:")
+        std.text.push_u64(mut key, id)
+    }
+    for id in plan.late_ids {
+        key.push(",l:")
+        std.text.push_u64(mut key, id)
+    }
+    key
+}
+
 // --- 4. Live Client Data API (https://127.0.0.1:2999) ---
 
 pub fn compute_objective_timers_for_mode(

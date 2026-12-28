@@ -762,23 +762,6 @@ pub fn decode_image_bytes(data: [u8], max_w: u64, max_h: u64) -> Option<DecodedI
     })
 }
 
-pub fn resolve_font_path(filename: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let candidates: Vec<str> = []
-    candidates.push(std.path.join(std.path.join("assets", "fonts"), filename))
-    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
-        candidates.push(std.path.join(std.path.join(std.path.join(local_app, "Programs"), "lolalolxd"), std.path.join(std.path.join("assets", "fonts"), filename)))
-    }
-    for path in candidates {
-        let exists = try { std.sys.Fs.exists(path)? } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if exists {
-            return .Some(path.clone())
-        }
-    }
-    .None
-}
-
 pub fn load_local_asset_image(
     filename: str,
     max_w: u64,
